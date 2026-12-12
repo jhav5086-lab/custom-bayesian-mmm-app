@@ -3,7 +3,7 @@ pymc>=5.10
 arviz<1
 numpyro
 jax
-numpy
+numpy<2.5
 pandas
 scipy
 matplotlib
