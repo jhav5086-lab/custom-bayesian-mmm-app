@@ -1,0 +1,9 @@
+streamlit
+pymc>=5.10
+arviz<1
+numpyro
+jax
+numpy
+pandas
+scipy
+matplotlib
