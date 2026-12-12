@@ -1,0 +1,12 @@
+# Secrets & API Keys
+.streamlit/secrets.toml
+.env
+
+# Data & Outputs
+*.csv
+mmm_output/
+app_output/
+
+# Python
+__pycache__/
+*.nc
