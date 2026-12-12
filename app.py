@@ -39,8 +39,9 @@ if run_button:
             shutil.rmtree(out_dir) # Clean previous runs
             
         # 3. Build the command
+        import sys
         cmd = [
-            "python", "mmm_pipeline.py",
+            sys.executable, "mmm_pipeline.py",
             "--csv", input_path,
             "--mode", mode,
             "--margin", str(margin),
