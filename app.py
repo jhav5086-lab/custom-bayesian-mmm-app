@@ -4,6 +4,8 @@ import subprocess
 import os
 import sys
 import tempfile
+import json
+from adapter import guess_config
 
 # --- Page Configuration ---
 st.set_page_config(page_title="Bayesian MMM Engine", page_icon="📊", layout="wide")
@@ -19,8 +21,11 @@ with st.sidebar:
     st.header("2. Model Settings")
     margin = st.slider("Gross Margin (%)", min_value=10, max_value=90, value=50, step=5) / 100
     mode = st.selectbox("Sampling Mode", ["dev", "full"], index=0, help="Dev is faster (fewer draws). Full is for production reports.")
+    
+    st.header("3. Channel Treatment")
     aff_choice = st.radio("Affiliate (AFF) channel",
-                          ["Include, not causal (recommended)", "Include as causal", "Exclude"])
+                          ["Include, not causal (recommended)", "Include as causal", "Exclude"],
+                          help="Affiliate spend usually follows sales, so it is marked 'not causal' by default.")
     
     st.divider()
     run_button = st.button("🚀 Run MMM Engine", type="primary", use_container_width=True)
@@ -30,21 +35,46 @@ def run_model(data_bytes):
     # A private temporary folder per run, so users never share files
     with tempfile.TemporaryDirectory() as work:
         input_path = os.path.join(work, "data.csv")
+        config_path = os.path.join(work, "config.json")
         out_dir = os.path.join(work, "out")
+        
+        # 1. Save the CSV
         with open(input_path, "wb") as f:
             f.write(data_bytes)
-        cmd = [sys.executable, "mmm_pipeline.py", "--csv", input_path,
-               "--mode", mode, "--margin", str(margin), "--out", out_dir]
-        if aff_choice == "Include as causal":
-            cmd.append("--aff-causal")
-        elif aff_choice == "Exclude":
-            cmd.append("--no-aff")
+            
+        # 2. Automatically guess the column mapping using adapter.py
+        df_raw = pd.read_csv(input_path)
+        cfg = guess_config(list(df_raw.columns))
+        
+        # Handle AFF settings based on the radio button
+        for ch in cfg['channels']:
+            if 'aff' in ch['name'].lower():
+                if aff_choice == "Exclude":
+                    cfg['channels'].remove(ch)
+                elif aff_choice == "Include, not causal (recommended)":
+                    ch['commission'] = True
+                elif aff_choice == "Include as causal":
+                    ch['commission'] = False
+                    
+        with open(config_path, "w") as f:
+            json.dump(cfg, f)
+            
+        # 3. Run the engine (Now includes --config!)
+        cmd = [sys.executable, "mmm_pipeline.py", 
+               "--csv", input_path, 
+               "--config", config_path,
+               "--mode", mode, 
+               "--margin", str(margin), 
+               "--out", out_dir]
+        
         process = subprocess.run(cmd, capture_output=True, text=True)
         if process.returncode != 0:
             return {"error": process.stderr}
-        # Read everything into memory before the folder is deleted
+            
+        # 4. Read everything into memory before the folder is deleted
         with open(os.path.join(out_dir, "MMM_report.pdf"), "rb") as f:
             pdf = f.read()
+            
         return {"roi": pd.read_csv(os.path.join(out_dir, "roi_posterior.csv")),
                 "scen": pd.read_csv(os.path.join(out_dir, "scenarios.csv")),
                 "pdf": pdf}
