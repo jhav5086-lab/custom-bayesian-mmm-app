@@ -5,7 +5,11 @@
 # Data & Outputs
 *.csv
 mmm_output/
+meridian_output/
 app_output/
+
+# Environments
+meridian_env/
 
 # Python
 __pycache__/
