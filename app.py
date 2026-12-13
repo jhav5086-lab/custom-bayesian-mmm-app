@@ -76,7 +76,10 @@ def run_model(data_bytes):
         with open(os.path.join(out_dir, "MMM_report.pdf"), "rb") as f:
             pdf = f.read()
             
-        return {"roi": pd.read_csv(os.path.join(out_dir, "roi_posterior.csv")),
+        with open(os.path.join(out_dir, "validation.json")) as f:
+            val = json.load(f)
+
+        return {"val": val, "roi": pd.read_csv(os.path.join(out_dir, "roi_posterior.csv")),
                 "scen": pd.read_csv(os.path.join(out_dir, "scenarios.csv")),
                 "pdf": pdf}
 
@@ -99,6 +102,18 @@ if result and "error" in result:
 elif result:
     roi_df, scen_df = result["roi"], result["scen"]
     st.success("✅ Model finished.")
+    val = result["val"]
+    failed = val["verdict"] == "FAIL"
+    detail = (f"Forecast test on unseen months: average error {val['monthly_mape']:.0%}, "
+              f"worst month {val['worst_month']:.0f}%.")
+    if failed:
+        roi_df = roi_df.assign(status="Diagnostic only")
+        st.warning("**Not ready for budget decisions.** " + detail +
+                   " ROI figures are shown for diagnosis only, and budget scenarios are hidden.")
+    elif val["verdict"] == "MARGINAL":
+        st.info("**Directional only.** " + detail + " Test any change on a small scale first.")
+    else:
+        st.success("**Forecast test passed.** " + detail + " This does not prove each channel's ROI.")
     st.header("Executive Summary")
     col1, col2 = st.columns(2)
     with col1:
@@ -108,9 +123,12 @@ elif result:
         st.dataframe(display_df.round(2), use_container_width=True, hide_index=True)
     with col2:
         st.subheader("Budget Scenarios")
+        if failed:
+            st.write("Hidden because the forecast test failed.")
         display_scen = scen_df[["scenario", "d_profit_median", "P_profit_gt_0", "note"]].copy()
         display_scen.columns = ["Scenario", "Δ Profit", "P(Profit>0)", "Note"]
-        st.dataframe(display_scen.round(2), use_container_width=True, hide_index=True)
+        if not failed:
+            st.dataframe(display_scen.round(2), use_container_width=True, hide_index=True)
 
     st.header("Downloads")
     col_dl1, col_dl2 = st.columns(2)
