@@ -2,7 +2,7 @@
 
 # 📊 Custom Bayesian Marketing Mix Model (MMM) Engine
 
-**A production-grade Bayesian MMM pipeline that calculates channel ROI, simulates budget scenarios, and generates executive PDF reports.**
+**A prototype Bayesian MMM pipeline that calculates channel ROI, simulates budget scenarios, and generates executive PDF reports.**
 
 [![Live Demo](https://img.shields.io/badge/🚀_Live_Demo-Try_it_now-FF4B4B?style=for-the-badge&logo=streamlit&logoColor=white)](https://custom-bayesian-mmm-app-pqgbeofwiuq7dbfwajjxn3.streamlit.app/)
 [![Python](https://img.shields.io/badge/Python-3.10+-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
@@ -33,12 +33,20 @@ This application is a **fully custom, end-to-end Bayesian simulation engine** bu
 
 ---
 
+## ⚠️ Current limitations
+
+- Works only with the expected column names, the channels SEA, SHO, DIS, SOC and AFF, and data covering the fixed 2019–2020 windows.
+- ROI figures are model estimates that have not been calibrated with lift tests.
+- Testing on simulated data with known ROI is not finished.
+
+---
+
 ## 🛡️ The "Guardrail" Architecture
 
-This engine tackles the two biggest failure modes in Marketing Mix Modeling: **Endogeneity** and **Collinearity**.
+This prototype includes some checks for two common MMM problems, **endogeneity** and **collinearity**. They reduce the risk but do not remove it.
 
-1. **Endogeneity Detection:** The engine automatically detects when a channel's spend is a function of the target variable (e.g., affiliate commissions) and flags it as `Validate (not causal)`, preventing false-positive budget allocation.
-2. **Identifiability Guardrails:** When data is perfectly collinear (e.g., media spend perfectly tracks the Christmas season), models will often hallucinate high ROIs. This engine checks the posterior intervals and automatically flags unreliable channels as `Inconclusive`, protecting the user from making bad decisions on noise.
+1. **Affiliate handling:** The channel named `AFF` is treated as not causal by default, because affiliate commissions depend on revenue. Other channels are not checked for this.
+2. **Uncertainty flags:** Channels with very wide or prior-driven estimates are labelled low confidence or `Inconclusive`. This does not catch every confounded result.
 3. **True Out-of-Sample Validation:** The pipeline trains on historical data and strictly evaluates on unseen future months, assigning a `PASS`, `MARGINAL`, or `FAIL` forecasting grade.
 
 ```mermaid
