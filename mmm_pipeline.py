@@ -536,6 +536,8 @@ def analyze(ctx, fit, hold):
 
     # ---- holdout (true out-of-sample) ----
     ho = holdout_eval(ctx, hold)
+    if ho['verdict'] == 'FAIL':
+        roi_df['status'] = 'Diagnostic only'
     return dict(P=P, roi_df=roi_df, scen_df=scen_df, opt=opt, frontier=frontier, holdout=ho, ctx=ctx, fit=fit, hold_fit=hold,
                 media_share=media_share, media_share_lo=pct(media_share_draws, 5), media_share_hi=pct(media_share_draws, 95),
                 full_base_med=float(np.median(full_base)), contrib_daily=contrib_daily, contrib_base=contrib_base,
@@ -731,8 +733,8 @@ def build_pdf(R, path):
     ax = fig.add_axes([0.08, 0.30, 0.84, 0.18]); ax.axis('off')
     ax.add_patch(plt.Rectangle((0, 0), 1, 1, transform=ax.transAxes, color=LIGHT))
     ax.text(0.03, 0.82, 'Out-of-sample validation', fontsize=9, color=GREY, va='top')
-    ax.text(0.03, 0.55, {'PASS': 'PASSED', 'MARGINAL': 'DIRECTIONAL', 'FAIL': 'DIAGNOSTIC ONLY'}[ho['verdict']], fontsize=20, fontweight='bold', color=vcol, va='top')
-    ax.text(0.42, 0.80, f"Monthly MAPE {ho['mmape']:.1%}   |   worst month {ho['max_abs']:.0f}%\nDaily MAPE {ho['dmape']:.0%}   |   90% coverage {ho['coverage']:.0%}\n"
+    ax.text(0.03, 0.68, {'PASS': 'PASSED', 'MARGINAL': 'DIRECTIONAL', 'FAIL': 'DIAGNOSTIC ONLY'}[ho['verdict']], fontsize=20, fontweight='bold', color=vcol, va='top')
+    ax.text(0.03, 0.40, f"Monthly MAPE {ho['mmape']:.1%}   |   worst month {ho['max_abs']:.0f}%\nDaily MAPE {ho['dmape']:.0%}   |   90% coverage {ho['coverage']:.0%}\n"
                         f"Run mode: {MODE} ({CHAINS} chains x {DRAWS} draws)", fontsize=9, color='#212529', va='top', linespacing=1.7)
     if MODE != 'full':
         fig.text(0.08, 0.25, f"DRAFT: run in '{MODE}' mode. Re-run with --mode full before circulating.", fontsize=9.5, color=RED, fontweight='bold')
@@ -775,7 +777,7 @@ def build_pdf(R, path):
     tile(fig, x0 + (w + g), 0.825, w, 0.085, 'Media share of revenue', f"{R['media_share']:.0%}",
          f"90%: {R['media_share_lo']:.0%}-{R['media_share_hi']:.0%} (joint)", RED if R['media_share'] > MEDIA_SHARE_WARN else TEAL)
     tile(fig, x0 + 2 * (w + g), 0.825, w, 0.085, 'Break-even ROAS', f"{BREAK_EVEN:.2f}", f"at {GROSS_MARGIN:.0%} margin (assumed)", NAVY)
-    tile(fig, x0 + 3 * (w + g), 0.825, w, 0.085, 'Channels: scale / reduce', f"{n_scale} / {n_red}", f"of {len(ok)} modelled", TEAL)
+    tile(fig, x0 + 3 * (w + g), 0.825, w, 0.085, 'Channels: scale / reduce', 'n/a' if ho['verdict'] == 'FAIL' else f"{n_scale} / {n_red}", 'no advice on FAIL' if ho['verdict'] == 'FAIL' else f"of {len(ok)} modelled", TEAL)
     y = 0.80
     y = heading(fig, y, 'Key findings')
     for head, text in narrative(R):
@@ -837,7 +839,7 @@ def build_pdf(R, path):
     # ---- 4. response curves ----
     fig = rep.page('Response Curves', 'Steady-state revenue uplift (%) vs daily spend; median and 90% band; dashed = average daily spend in baseline window')
     for i, k in enumerate(PAID):
-        ax = fig.add_axes([0.09 + (i % 2) * 0.47, 0.67 - (i // 2) * 0.26, 0.38, 0.20])
+        ax = fig.add_axes([0.09 + (i % 2) * 0.49, 0.67 - (i // 2) * 0.26, 0.36, 0.20])
         avg = bs[k] / R['n_base_days']
         xs = np.linspace(0, max(avg * 3, 1), 90)
         cur = np.exp(P['b_media'][:, i, None] * expit(P['S'][:, i, None] * (np.log(np.maximum(xs[None, :], 1e-3)) - np.log(P['K'][:, i, None])))) - 1
@@ -845,7 +847,9 @@ def build_pdf(R, path):
         ax.plot(xs, np.median(cur, 0) * 100, color=CH_COL[k], lw=2)
         ax.axvline(avg, color=NAVY, ls='--', lw=1)
         ax.set_title(k)
-        ax.set_xlabel('daily spend ($)'); ax.set_ylabel('uplift (%)')
+        ax.set_xlabel('daily spend ($K)'); ax.set_ylabel('uplift (%)')
+        ax.xaxis.set_major_locator(matplotlib.ticker.MaxNLocator(5))
+        ax.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v / 1e3:g}"))
     para(fig, 0.075, "Uplift = exp(b x Hill(adstocked spend)) - 1, the multiplicative lift on baseline revenue when this channel runs at steady state. "
          "A wide band means the curve shape is not identified from the data.", size=7.8, color=GREY, style='italic')
     rep.save(fig)
@@ -901,62 +905,63 @@ def build_pdf(R, path):
          "so a model/platform ratio far from 1 flags a channel to examine, not necessarily an error.", size=7.8, color=GREY)
     rep.save(fig)
 
-    # ---- 7. scenarios ----
-    fig = rep.page('Budget Scenarios', f"Change vs baseline window; profit = revenue x {GROSS_MARGIN:.0%} margin minus spend")
-    sc = scen[['scenario', 'd_spend', 'd_rev_median', 'd_profit_median', 'd_profit_lo90', 'd_profit_hi90', 'P_profit_gt_0']].copy()
-    for c in ['d_spend', 'd_rev_median', 'd_profit_median', 'd_profit_lo90', 'd_profit_hi90']:
-        sc[c] = sc[c].map(lambda v: susd(v))
-    sc['P_profit_gt_0'] = sc['P_profit_gt_0'].map(lambda v: f"{v:.0%}")
-    sc.columns = ['Scenario', 'Spend', 'Revenue', 'Profit', 'Profit lo90', 'Profit hi90', 'P(profit>0)']
-    ax = fig.add_axes([0.06, 0.75, 0.88, 0.14])
-    table(ax, sc, widths=[0.34, 0.11, 0.11, 0.11, 0.11, 0.11, 0.11], fs=7.2, scale=1.8)
-    ax = fig.add_axes([0.28, 0.35, 0.64, 0.30])
-    yy = np.arange(len(scen))[::-1]
-    ax.barh(yy, scen['d_profit_median'] / 1e3, color=[GREEN if v > 0 else RED for v in scen['d_profit_median']], alpha=0.8)
-    ax.errorbar(scen['d_profit_median'] / 1e3, yy, xerr=[(scen['d_profit_median'] - scen['d_profit_lo90']) / 1e3, (scen['d_profit_hi90'] - scen['d_profit_median']) / 1e3],
-                fmt='none', ecolor=NAVY, capsize=3)
-    ax.axvline(0, color='black', lw=0.8)
-    ax.set_yticks(yy); ax.set_yticklabels([s.split(':')[0] + ' ' + s.split(': ')[1][:30] for s in scen['scenario']], fontsize=7)
-    ax.set_xlabel('profit change, $K (median and 90% interval)')
-    y = 0.28
-    for _, s in scen.iterrows():
-        if s['note']:
-            y = para(fig, y, f"{s['scenario'].split(':')[0]}: {s['note']}", size=8, color=AMBER, weight='bold')
-    para(fig, y, "Scenarios scale every day of the baseline window uniformly and extrapolate the fitted Hill curve; large moves rely on curve shape that is weakly identified for prior-driven channels. Probabilities are conditional on the model and its assumptions, including that spend is exogenous.", size=8, color=GREY)
-    rep.save(fig)
+    if ho['verdict'] != 'FAIL':      # no scenario or optimiser pages after a failed check
+        # ---- 7. scenarios ----
+        fig = rep.page('Budget Scenarios', f"Change vs baseline window; profit = revenue x {GROSS_MARGIN:.0%} margin minus spend")
+        sc = scen[['scenario', 'd_spend', 'd_rev_median', 'd_profit_median', 'd_profit_lo90', 'd_profit_hi90', 'P_profit_gt_0']].copy()
+        for c in ['d_spend', 'd_rev_median', 'd_profit_median', 'd_profit_lo90', 'd_profit_hi90']:
+            sc[c] = sc[c].map(lambda v: susd(v))
+        sc['P_profit_gt_0'] = sc['P_profit_gt_0'].map(lambda v: f"{v:.0%}")
+        sc.columns = ['Scenario', 'Spend', 'Revenue', 'Profit', 'Profit lo90', 'Profit hi90', 'P(profit>0)']
+        ax = fig.add_axes([0.06, 0.75, 0.88, 0.14])
+        table(ax, sc, widths=[0.34, 0.11, 0.11, 0.11, 0.11, 0.11, 0.11], fs=7.2, scale=1.8)
+        ax = fig.add_axes([0.28, 0.35, 0.64, 0.30])
+        yy = np.arange(len(scen))[::-1]
+        ax.barh(yy, scen['d_profit_median'] / 1e3, color=[GREEN if v > 0 else RED for v in scen['d_profit_median']], alpha=0.8)
+        ax.errorbar(scen['d_profit_median'] / 1e3, yy, xerr=[(scen['d_profit_median'] - scen['d_profit_lo90']) / 1e3, (scen['d_profit_hi90'] - scen['d_profit_median']) / 1e3],
+                    fmt='none', ecolor=NAVY, capsize=3)
+        ax.axvline(0, color='black', lw=0.8)
+        ax.set_yticks(yy); ax.set_yticklabels([s.split(':')[0] + ' ' + s.split(': ')[1][:30] for s in scen['scenario']], fontsize=7)
+        ax.set_xlabel('profit change, $K (median and 90% interval)')
+        y = 0.28
+        for _, s in scen.iterrows():
+            if s['note']:
+                y = para(fig, y, f"{s['scenario'].split(':')[0]}: {s['note']}", size=8, color=AMBER, weight='bold')
+        para(fig, y, "Scenarios scale every day of the baseline window uniformly and extrapolate the fitted Hill curve; large moves rely on curve shape that is weakly identified for prior-driven channels. Probabilities are conditional on the model and its assumptions, including that spend is exogenous.", size=8, color=GREY)
+        rep.save(fig)
 
-    # ---- 8. optimiser ----
-    fig = rep.page('Budget Optimisation', f"Causal channels only; each within +/-{opt['bound']:.0%} of current; prior-driven channels may be cut, not increased")
-    ax = fig.add_axes([0.08, 0.60, 0.86, 0.27])
-    xi = np.arange(len(opt['channels'])); wd = 0.38
-    ax.bar(xi - wd / 2, opt['current'] / 1e6, wd, color=GREY, label='Current')
-    ax.bar(xi + wd / 2, opt['optimal'] / 1e6, wd, color=TEAL, label='Optimised')
-    for j in range(len(xi)):
-        ax.text(xi[j] + wd / 2, opt['optimal'][j] / 1e6 + 0.02, f"{opt['ratio'][j]:.2f}x", ha='center', fontsize=7)
-    ax.set_xticks(xi); ax.set_xticklabels(opt['channels']); ax.set_ylabel('annual spend, $M'); ax.legend(frameon=False)
-    ax.set_title('Current vs optimised allocation (same total budget)')
-    ax = fig.add_axes([0.08, 0.26, 0.86, 0.26])
-    for kind, col in (('proportional', GREY), ('optimised', TEAL)):
-        f = R['frontier'][R['frontier'].kind == kind]
-        ax.plot(f.budget_pct, f.d_profit / 1e3, 'o-', color=col, lw=2, label=kind)
-        if kind == 'optimised':
-            ax.fill_between(f.budget_pct, f.d_profit_lo / 1e3, f.d_profit_hi / 1e3, color=col, alpha=0.15)
-    ax.axhline(0, color='black', lw=0.8)
-    ax.set_xlabel('total causal budget (% of current)'); ax.set_ylabel('profit change vs current, $K')
-    ax.set_title('Profit vs budget: proportional scaling and optimised mix'); ax.legend(frameon=False)
-    d = opt['d_profit']
-    y = 0.20
-    y = para(fig, y, f"At the current total budget the optimised mix changes revenue by {susd(opt['d_rev'][0])} and profit by {susd(d[0])} "
-             f"(90%: {susd(d[1])} to {susd(d[2])}; model P(profit>0) {opt['p_profit']:.0%}).", size=8.8, weight='bold', width=96)
-    fo = R['frontier'][R['frontier'].kind == 'optimised']
-    bst = fo.loc[fo['d_profit'].idxmax()]
-    edge = ' (the edge of the tested range, so the profit-maximising budget may be lower still)' if bst['budget_pct'] <= fo['budget_pct'].min() else ''
-    y = para(fig, y, f"Within {fo['budget_pct'].min():.0f}-{fo['budget_pct'].max():.0f}% of current causal budget, profit is highest at {bst['budget_pct']:.0f}% with the optimised mix{edge}. "
-             f"At {GROSS_MARGIN:.0%} margin this depends heavily on the {R['recip']} estimate, so test before acting.", size=8.4)
-    y = para(fig, y, f"Optimiser converged from {opt['ok']} of {opt['n_starts']} starting points. Spend outside observed ranges relies on the fitted curve; "
-             "treat shifts at the +/- bound as hypotheses for a pilot, not as targets. "
-             , size=8.2, color=GREY)
-    rep.save(fig)
+        # ---- 8. optimiser ----
+        fig = rep.page('Budget Optimisation', f"Causal channels only; each within +/-{opt['bound']:.0%} of current; prior-driven channels may be cut, not increased")
+        ax = fig.add_axes([0.08, 0.60, 0.86, 0.27])
+        xi = np.arange(len(opt['channels'])); wd = 0.38
+        ax.bar(xi - wd / 2, opt['current'] / 1e6, wd, color=GREY, label='Current')
+        ax.bar(xi + wd / 2, opt['optimal'] / 1e6, wd, color=TEAL, label='Optimised')
+        for j in range(len(xi)):
+            ax.text(xi[j] + wd / 2, opt['optimal'][j] / 1e6 + 0.02, f"{opt['ratio'][j]:.2f}x", ha='center', fontsize=7)
+        ax.set_xticks(xi); ax.set_xticklabels(opt['channels']); ax.set_ylabel('annual spend, $M'); ax.legend(frameon=False)
+        ax.set_title('Current vs optimised allocation (same total budget)')
+        ax = fig.add_axes([0.08, 0.26, 0.86, 0.26])
+        for kind, col in (('proportional', GREY), ('optimised', TEAL)):
+            f = R['frontier'][R['frontier'].kind == kind]
+            ax.plot(f.budget_pct, f.d_profit / 1e3, 'o-', color=col, lw=2, label=kind)
+            if kind == 'optimised':
+                ax.fill_between(f.budget_pct, f.d_profit_lo / 1e3, f.d_profit_hi / 1e3, color=col, alpha=0.15)
+        ax.axhline(0, color='black', lw=0.8)
+        ax.set_xlabel('total causal budget (% of current)'); ax.set_ylabel('profit change vs current, $K')
+        ax.set_title('Profit vs budget: proportional scaling and optimised mix'); ax.legend(frameon=False)
+        d = opt['d_profit']
+        y = 0.20
+        y = para(fig, y, f"At the current total budget the optimised mix changes revenue by {susd(opt['d_rev'][0])} and profit by {susd(d[0])} "
+                 f"(90%: {susd(d[1])} to {susd(d[2])}; model P(profit>0) {opt['p_profit']:.0%}).", size=8.8, weight='bold', width=96)
+        fo = R['frontier'][R['frontier'].kind == 'optimised']
+        bst = fo.loc[fo['d_profit'].idxmax()]
+        edge = ' (the edge of the tested range, so the profit-maximising budget may be lower still)' if bst['budget_pct'] <= fo['budget_pct'].min() else ''
+        y = para(fig, y, f"Within {fo['budget_pct'].min():.0f}-{fo['budget_pct'].max():.0f}% of current causal budget, profit is highest at {bst['budget_pct']:.0f}% with the optimised mix{edge}. "
+                 f"At {GROSS_MARGIN:.0%} margin this depends heavily on the {R['recip']} estimate, so test before acting.", size=8.4)
+        y = para(fig, y, f"Optimiser converged from {opt['ok']} of {opt['n_starts']} starting points. Spend outside observed ranges relies on the fitted curve; "
+                 "treat shifts at the +/- bound as hypotheses for a pilot, not as targets. "
+                 , size=8.2, color=GREY)
+        rep.save(fig)
 
     # ---- 9. model fit ----
     fig = rep.page('Model Fit (in-sample)', 'Posterior median vs actual revenue over the full data window; fitted on all data, so not a test of forecasting')
@@ -1007,8 +1012,8 @@ def build_pdf(R, path):
     ax = fig.add_axes([0.06, 0.34, 0.88, 0.54])
     table(ax, s, fs=6.3, scale=1.12)
     bad = fit['bad']
-    fig.text(0.06, 0.315, (f"{len(bad)} parameter(s) with R-hat > 1.01 or ESS < 400: " + ", ".join(bad.index[:8])) if len(bad)
-             else "All parameters, including controls: R-hat <= 1.01 and ESS >= 400.", fontsize=8.3, color=RED if len(bad) else GREEN, va='top')
+    para(fig, 0.318, (f"{len(bad)} parameter(s) with R-hat > 1.01 or ESS < 400: " + ", ".join(bad.index[:8])) if len(bad)
+             else "All parameters, including controls: R-hat <= 1.01 and ESS >= 400.", size=8.3, color=RED if len(bad) else GREEN, width=115)
     cs = fit['ctrl_summary'].round(3).reset_index().rename(columns={'index': 'control'})
     cs = cs[cs['control'].str.startswith('ctl:') | cs['control'].isin(['trend', 'shock', 'discount'])].head(8)[['control', 'mean', 'sd', 'hdi_5%', 'hdi_95%', 'r_hat']]
     ax = fig.add_axes([0.06, 0.07, 0.88, 0.2])
