@@ -96,7 +96,7 @@ def guess_config(columns):
             if any(w in low for w in words) and not any(a in low for a in avoid):
                 return c
         return None
-    spend = [c for c in columns if re.search(r'spend|cost', c, re.I) and not re.search(r'comp|gross|total', c, re.I)]
+    spend = [c for c in columns if re.search(r'spend|cost', c, re.I) and not re.search(r'comp|gross|total|paid|media', c, re.I)]
     channels = []
     for col in spend[:MAX_CHANNELS]:
         name = re.sub(r'(?i)^p_|[_ ]?(net)?[_ ]?(spend|cost)$', '', col).strip('_ ') or col
