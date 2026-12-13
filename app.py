@@ -23,9 +23,12 @@ with st.sidebar:
     mode = st.selectbox("Sampling Mode", ["dev", "full"], index=0, help="Dev is faster (fewer draws). Full is for production reports.")
     
     st.header("3. Channel Treatment")
-    aff_choice = st.radio("Affiliate (AFF) channel",
-                          ["Include, not causal (recommended)", "Include as causal", "Exclude"],
-                          help="Affiliate spend usually follows sales, so it is marked 'not causal' by default.")
+    aff_choice = st.radio("Commission-paid channels (e.g. affiliate, partner, referral)",
+                          ["Exclude from the model (recommended)", "Model normally (only if spend does NOT follow its own revenue)"],
+                          help="A channel whose spend is a commission on its own sales (affiliate programs are the "
+                               "most common example) is excluded by default, because its spend is partly caused by "
+                               "the outcome, not the other way round. Only choose 'Model normally' if you've checked "
+                               "this channel's spend doesn't track its own revenue.")
     
     st.divider()
     run_button = st.button("🚀 Run MMM Engine", type="primary", use_container_width=True)
@@ -46,15 +49,13 @@ def run_model(data_bytes):
         df_raw = pd.read_csv(input_path)
         cfg = guess_config(list(df_raw.columns))
         
-        # Handle AFF settings based on the radio button
+        # Apply the commission-channel choice to every channel the adapter already
+        # auto-detected as commission-paid (by its own heuristic, not a name match
+        # like "aff" -- that would miss any commission channel not literally named
+        # that, which defeats the point of a general-purpose tool).
         for ch in cfg['channels']:
-            if 'aff' in ch['name'].lower():
-                if aff_choice == "Exclude":
-                    cfg['channels'].remove(ch)
-                elif aff_choice == "Include, not causal (recommended)":
-                    ch['commission'] = True
-                elif aff_choice == "Include as causal":
-                    ch['commission'] = False
+            if ch.get('commission'):
+                ch['commission'] = (aff_choice == "Exclude from the model (recommended)")
                     
         with open(config_path, "w") as f:
             json.dump(cfg, f)
