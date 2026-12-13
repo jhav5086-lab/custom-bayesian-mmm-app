@@ -599,6 +599,10 @@ def narrative(R):
         bul.append(("Platform reconciliation", f"Platforms report {tot_pl:.0%} of total revenue as paid-attributed, against {R['media_share']:.0%} credited by the model. "
                     + (f"Model credit differs from platform-reported revenue by more than {PLATFORM_RATIO_HI:.0f}x for " + ", ".join(f"{r.channel} ({r.ratio:.1f}x)" for r in far.itertuples())
                        + ". Last-touch platform revenue usually overstates incrementality, so a model credit far above it points to baseline leaking into media." if len(far) else "Channel-level model credit is within 2x of platform-reported revenue.")))
+    if v == 'FAIL':
+        bul.append(("No budget advice", "The forecast check failed, so no scale, cut or reallocation advice is given. "
+                    "Improve the model or data and re-run."))
+        return bul
     sc = ok[ok['status'].str.startswith('Scale')]
     rd = ok[ok['status'].str.startswith('Reduce')]
     for _, r in sc.iterrows():
@@ -727,7 +731,7 @@ def build_pdf(R, path):
     ax = fig.add_axes([0.08, 0.30, 0.84, 0.18]); ax.axis('off')
     ax.add_patch(plt.Rectangle((0, 0), 1, 1, transform=ax.transAxes, color=LIGHT))
     ax.text(0.03, 0.82, 'Out-of-sample validation', fontsize=9, color=GREY, va='top')
-    ax.text(0.03, 0.55, ho['verdict'], fontsize=26, fontweight='bold', color=vcol, va='top')
+    ax.text(0.03, 0.55, {'PASS': 'PASSED', 'MARGINAL': 'DIRECTIONAL', 'FAIL': 'DIAGNOSTIC ONLY'}[ho['verdict']], fontsize=20, fontweight='bold', color=vcol, va='top')
     ax.text(0.42, 0.80, f"Monthly MAPE {ho['mmape']:.1%}   |   worst month {ho['max_abs']:.0f}%\nDaily MAPE {ho['dmape']:.0%}   |   90% coverage {ho['coverage']:.0%}\n"
                         f"Run mode: {MODE} ({CHAINS} chains x {DRAWS} draws)", fontsize=9, color='#212529', va='top', linespacing=1.7)
     if MODE != 'full':
@@ -808,7 +812,7 @@ def build_pdf(R, path):
             y = para(fig, y, r['flags'], size=7.8, width=112, x=0.16)
     y = heading(fig, y - 0.01, 'How to read these numbers')
     for t in [f"ROAS is incremental revenue per $ spent, not profit. Profit uses an assumed {GROSS_MARGIN:.0%} gross margin; replace it with your real figure.",
-              "Commission-paid channels are left out of the model, so they have no ROI here.",
+              *(["Commission-paid channels are left out of the model, so they have no ROI here."] if EXCLUDED else []),
               "Channels labelled low confidence or Inconclusive have posteriors dominated by the prior; confirm with a holdout or lift test before moving money.",
               f"All effects are model-inferred from {len(df) / 365.25:.1f} years of data with no experimental calibration."]:
         y = para(fig, y, "- " + t, size=8.2, width=122)
@@ -1037,7 +1041,10 @@ def build_pdf(R, path):
     steps = []
     if EXCLUDED:
         steps.append(f"Measure {', '.join(EXCLUDED)} with a holdout test; spend that follows sales cannot be measured by this model.")
-    steps.append(f"Test the {R['donor']} to {R['recip']} shift on a small scale and compare with a region or period left unchanged.")
+    if R['holdout']['verdict'] == 'FAIL':
+        steps.append("Improve forecast accuracy (more history, known demand drivers) before testing any budget shift.")
+    else:
+        steps.append(f"Test the {R['donor']} to {R['recip']} shift on a small scale and compare with a region or period left unchanged.")
     steps.append("Use your real profit margin and re-run.")
     steps.append("Re-fit every quarter.")
     for i, t in enumerate(steps, 1):
@@ -1059,6 +1066,9 @@ def save_outputs(ctx, fit, hold, R, t_all):
     if fit.get('idata') is not None:
         az.to_netcdf(fit['idata'], os.path.join(OUT, 'mmm_idata.nc'))
         az.to_netcdf(hold['idata'], os.path.join(OUT, 'mmm_idata_holdout.nc'))
+    ho = R['holdout']
+    with open(os.path.join(OUT, 'validation.json'), 'w') as f:
+        json.dump(dict(verdict=ho['verdict'], monthly_mape=float(ho['mmape']), worst_month=float(ho['max_abs'])), f)
     with open(os.path.join(OUT, 'run_config.json'), 'w') as f:
         json.dump(dict(mode=MODE, chains=CHAINS, draws=DRAWS, tune=TUNE, channels=PAID, causal=CAUSAL, margin=GROSS_MARGIN,
                        retrans=RETRANS_CORRECTION, hl_priors=HL_PRIORS, baseline=[BASE_START, BASE_END],
