@@ -15,6 +15,7 @@
 ## 📑 Table of Contents
 
 - [Overview](#-overview)
+- [Current limitations](#️-current-limitations)
 - [The "Guardrail" Architecture](#️-the-guardrail-architecture)
 - [Features](#-features)
 - [Data Inputs](#-data-inputs)
