@@ -111,11 +111,11 @@ if args.custom:
     # against used break-even 10.0 (margin 0.10) - the two were never aligned.
     if args.margin is not None:
         margin = args.margin
-        if custom_cfg and 'margin' in custom_cfg and abs(margin - custom_cfg['margin']) > 1e-9:
+        if custom_cfg and custom_cfg.get('margin') and abs(margin - custom_cfg['margin']) > 1e-9:
             print(f"WARNING: --margin {margin:.0%} does not match the custom run's margin "
                   f"{custom_cfg['margin']:.0%} (from {rc_path}). Break-even verdicts below will NOT be "
                   "apples-to-apples with that report's own break-even line.")
-    elif custom_cfg and 'margin' in custom_cfg:
+    elif custom_cfg and custom_cfg.get('margin'):
         margin = custom_cfg['margin']
         print(f"Using margin {margin:.0%} auto-read from {rc_path} (matches the custom run).")
     else:
