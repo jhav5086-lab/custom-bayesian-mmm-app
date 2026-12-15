@@ -42,7 +42,10 @@ if args.custom:
 
 cfg = json.load(open(args.config))
 d = adapt(args.csv, cfg)
-C = calendar_controls(d, groups=cfg.get('holiday_groups'))
+# "descriptor_features" in config.json (default true): set to false to turn off the
+# regex-based descr_* promo features and keep only the exact-string dummies - same flag
+# mmm_pipeline.py reads, so both models stay on the same control set either way.
+C = calendar_controls(d, groups=cfg.get('holiday_groups'), descriptor_features_on=cfg.get('descriptor_features', True))
 for k in range(1, 7):
     C[f'dow{k}'] = (d.date.dt.dayofweek == k).astype(float)
 # FIX (#2): Meridian's control set now matches mmm_pipeline.py's build_controls() -
