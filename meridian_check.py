@@ -42,10 +42,8 @@ if args.custom:
 
 cfg = json.load(open(args.config))
 d = adapt(args.csv, cfg)
-# "descriptor_features" in config.json (default true): set to false to turn off the
-# regex-based descr_* promo features and keep only the exact-string dummies - same flag
-# mmm_pipeline.py reads, so both models stay on the same control set either way.
-C = calendar_controls(d, groups=cfg.get('holiday_groups'), descriptor_features_on=cfg.get('descriptor_features', True))
+# Same promotion controls as mmm_pipeline.py (both call adapter.calendar_controls).
+C = calendar_controls(d, groups=cfg.get('holiday_groups'))
 for k in range(1, 7):
     C[f'dow{k}'] = (d.date.dt.dayofweek == k).astype(float)
 # FIX (#2): Meridian's control set now matches mmm_pipeline.py's build_controls() -
@@ -118,25 +116,28 @@ if args.custom:
     elif custom_cfg and custom_cfg.get('margin'):
         margin = custom_cfg['margin']
         print(f"Using margin {margin:.0%} auto-read from {rc_path} (matches the custom run).")
+    elif custom_cfg is not None and custom_cfg.get('margin') is None:
+        margin = None      # the custom run had no margin: compare returns only, no break-even
+        print("The custom run applied no margin, so the comparison has no break-even line.")
     else:
         sys.exit("No --margin given and no run_config.json found to infer it from. "
-                  "Pass --margin explicitly, matching the real margin used for the custom run.")
+                 "Pass --margin explicitly, or run without --custom.")
 
     mine = pd.read_csv(args.custom)[['channel', 'ROAS_median', 'ROAS_lo90', 'ROAS_hi90']]
     t = mine.merge(out, on='channel')
-    even = 1 / margin
+    even = 1 / margin if margin else None
 
     def verdict(r):
         if r.ROAS_lo90 > r.meridian_hi90 or r.meridian_lo90 > r.ROAS_hi90:
             return 'DISAGREE: intervals do not overlap'
-        if (r.ROAS_median > even) != (r.meridian_median > even):
+        if even is not None and (r.ROAS_median > even) != (r.meridian_median > even):
             return 'UNSURE: opposite sides of break-even'
         wide = max(r.ROAS_hi90 / max(r.ROAS_lo90, 1e-9), r.meridian_hi90 / max(r.meridian_lo90, 1e-9)) > 8
         return 'agree, but very wide intervals' if wide else 'agree'
     t['cross_check'] = t.apply(verdict, axis=1)
     t.to_csv(os.path.join(args.out, 'comparison.csv'), index=False)
     print(t.round(2).to_string(index=False))
-    print(f'\nBreak-even ROAS at {margin:.0%} margin: {even:.2f}. Agreement is not proof: both models can share a bias.')
+    print((f'\nBreak-even ROAS at {margin:.0%} margin: {even:.2f}. ' if even else '\n') + 'Agreement is not proof: both models can share a bias.')
     # Known, NOT auto-fixable from this script: the custom model fits log(Total_Revenue)
     # with AR(1) errors; Meridian here uses its own additive spline baseline with no
     # AR(1) term (Meridian's ModelSpec has no direct AR(1)-on-the-response option).
