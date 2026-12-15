@@ -18,11 +18,26 @@ def _parse():
     p.add_argument('--csv', default='US_MDL.csv')
     p.add_argument('--out', default='mmm_output')
     p.add_argument('--mode', default='full', choices=['smoke', 'dev', 'full'])
-    p.add_argument('--margin', type=float, default=0.50,
-                   help='gross margin on revenue (0-1). PLACEHOLDER - set your real margin.')
+    # FIX (#7): no silent placeholder default. A margin must now be explicitly supplied,
+    # so a run can no longer accidentally use a 10%/50% guess instead of the real
+    # contribution margin for the business.
+    p.add_argument('--margin', type=float, required=True,
+                   help='REQUIRED: real gross/contribution margin on revenue (0-1). '
+                        'There is no safe default - using the wrong number makes every '
+                        'profit and break-even figure in the report meaningless.')
     p.add_argument('--no-retrans', action='store_true')
     p.add_argument('--hl-prior', action='append', default=[], help='CH:median_days:log_sd, repeatable')
     p.add_argument('--holdout-target-accept', type=float, default=0.97)
+    # FIX (#8 Flaw A, partial): the holdout split used to be hardcoded at exactly 5 months
+    # before the data end, giving ONE fixed fold that happens to cover Black Friday/December
+    # using only a single prior peak season. This doesn't turn it into full rolling-origin CV
+    # (that needs multiple re-fits), but it at least lets you actually DO a rolling-origin
+    # check: re-run this script a few times with e.g. --holdout-months 5, then 8, then 11,
+    # and compare verdicts across folds instead of trusting one holiday-heavy split.
+    p.add_argument('--holdout-months', type=int, default=5,
+                   help='Months before data end where the holdout window starts. Re-run with '
+                        'different values (e.g. 5, 8, 11) for a manual rolling-origin check '
+                        'instead of trusting a single fixed split.')
     p.add_argument('--bound', type=float, default=0.50, help='optimiser: max +/- change per channel (0.5 = +/-50%%)')
     p.add_argument('--config', required=True, help='column mapping JSON')
     return p.parse_known_args()[0]
@@ -89,7 +104,7 @@ if CFG.get('shock_start'):
 BASE_END = str(_last.date())
 BASE_START = str((_last - pd.Timedelta(days=364)).date())
 SHOCK_START = CFG.get('shock_start') or None
-HOLDOUT_START = str((_last - pd.DateOffset(months=5)).replace(day=1).date())
+HOLDOUT_START = str((_last - pd.DateOffset(months=ARGS.holdout_months)).replace(day=1).date())
 SEED = 7
 ADSTOCK_LAGS = 60
 N_ROI_DRAWS, N_HOLD_DRAWS = 500, 300
@@ -141,8 +156,18 @@ def build_controls(df, fit_mask):
     for k in (1, 2):
         C[f'sin{k}'] = np.sin(2 * np.pi * k * doy / 365.25)
         C[f'cos{k}'] = np.cos(2 * np.pi * k * doy / 365.25)
-    t = np.arange(len(df)) / len(df)
-    C['trend'] = (t - t[fit_mask].mean()) / t[fit_mask].std()
+    # FIX (#5): the old trend was raw linear time, standardized on the fit window but then
+    # extrapolated straight-line into the holdout/forecast period - that's what let it drift
+    # negative (absorbing seasonality/adstock/promo mix) and then blow up monthly holdout
+    # error when projected forward. Two changes:
+    #   1. sqrt(t) instead of t: a damped trend that decelerates rather than growing (or
+    #      shrinking) without bound.
+    #   2. clip to the min/max actually observed in the FIT window: the trend covariate can
+    #      never be extrapolated past what the model was actually fit on.
+    t_raw = np.sqrt(np.arange(len(df), dtype=float))
+    fit_lo, fit_hi = t_raw[fit_mask].min(), t_raw[fit_mask].max()
+    t = np.clip(t_raw, fit_lo, fit_hi)
+    C['trend'] = (t - t[fit_mask].mean()) / (t[fit_mask].std() or 1)
     if df.loc[fit_mask, 'shock'].std() > 0:
         C['shock'] = df['shock']
     return C.values.astype(float), list(C.columns)
@@ -202,7 +227,12 @@ def build_and_fit(spend_dict, Xs, yv, K_prior, train_idx, draws, tune, target_ac
         hl = pm.LogNormal('hl', mu=hl_mu, sigma=hl_sd, shape=n_ch)
         lam = 0.5 ** (1.0 / hl)
         K = pm.LogNormal('K', mu=K_prior, sigma=1.0, shape=n_ch)
-        S = pm.LogNormal('S', mu=0.0, sigma=0.4, shape=n_ch)
+        # FIX (#3): S was LogNormal(mu=0, sigma=0.4), which puts real probability mass above 1
+        # and lets the Hill curve go convex (S-shaped: mROAS > ROAS at low spend) - that's what
+        # produced the unstable, specification-dependent SOC curve (S jumping 1.56 -> 2.16
+        # between otherwise-similar runs). Beta(2,2) is bounded on (0,1): concave/diminishing-
+        # returns saturation only, median 0.5, same prior weight at both ends.
+        S = pm.Beta('S', alpha=2.0, beta=2.0, shape=n_ch)
         media = pt.zeros(len(y_tr))
         for i, k in enumerate(PAID):
             a_i = (1.0 - lam[i]) * pt.dot(lags[k], lam[i] ** powers)
@@ -564,7 +594,12 @@ def holdout_eval(ctx, hold):
     ev = test & (df['shock'].values == 0)
     dmape = float(np.mean(np.abs(pm_[ev] - act[ev]) / act[ev]))
     cov = float(np.mean((act[ev] >= plo[ev]) & (act[ev] <= phi_[ev])))
-    pmean = np.median(np.exp(lm + retrans_term(P_tr)[:, None]), 0)
+    # FIX (#9 Flaw B): this used to be `np.median(np.exp(lm + retrans_term(P_tr)[:, None]), 0)` -
+    # a DIFFERENT, deterministic-retransformation prediction than the simulated-AR(1)-path
+    # `preds` used two lines above for daily MAPE/coverage. Daily and monthly scores were
+    # silently being computed from two different definitions of "predicted". Monthly now
+    # reuses pm_ (= median of the same simulated `preds`), so both metrics agree.
+    pmean = pm_
     mt = pd.DataFrame({'m': df['date'].dt.to_period('M')[ev], 'a': act[ev], 'p': pmean[ev], 'n': 1}).groupby('m').sum()
     mt = mt[mt['n'] == mt.index.days_in_month].drop(columns='n')      # complete months only
     if mt.empty:
@@ -751,7 +786,11 @@ def build_pdf(R, path):
         act = 'Bigger share' if x > 1.05 else 'Smaller share' if x < 0.95 else 'Same share'
         if ho['verdict'] == 'FAIL':
             act = 'Do not act'
-        sales = r['ROAS_median'] * r['spend_12m']
+        # FIX (#4): was `r['ROAS_median'] * r['spend_12m']` - a standalone one-channel-off
+        # credit that doesn't match the jointly-scaled 'model_inc_rev' used on the Revenue
+        # Decomposition page (page 7), causing the two pages to show different dollar figures
+        # for the same channel (e.g. SEA $9.26M vs $7.27M). Both pages now use the same number.
+        sales = r['model_inc_rev']
         rows.append([r['channel'], usd(r['spend_12m']), usd(sales), susd(sales * GROSS_MARGIN - r['spend_12m']),
                      f"{r['ROAS_lo90']:.1f} to {r['ROAS_hi90']:.1f}", 'Fair' if r['identified'] == 'yes' else 'Low', act])
     tb = pd.DataFrame(rows, columns=['Channel', 'Spend (12m)', 'Ad sales', 'Net profit', 'Sales per $1', 'Confidence', 'Mix test'])
@@ -1026,8 +1065,8 @@ def build_pdf(R, path):
     fig = rep.page('Methodology, Assumptions and Data Quality')
     y = 0.91
     y = heading(fig, y, 'Method')
-    for t in ["Target log(Total_Revenue). Media: geometric adstock (half-life parameter, 60-day truncation) then Hill saturation; one non-negative coefficient per channel. "
-              "Controls: promotions, holidays, day of week, two Fourier harmonics, linear trend, plus any discount, extra drivers and shock flag in the config. Errors AR(1). Weakly informative priors.",
+    for t in ["Target log(Total_Revenue). Media: geometric adstock (half-life parameter, 60-day truncation) then Hill saturation (slope bounded to concave-only response); one non-negative coefficient per channel. "
+              "Controls: promotions (by day type and, where available, by promo descriptor/intensity), holidays, day of week, two Fourier harmonics, a damped trend, plus any discount, extra drivers and shock flag in the config. Errors AR(1). Weakly informative priors.",
               "ROAS: baseline-window revenue with the channel at observed spend minus with it switched off, divided by spend. Marginal ROAS: effect of +1% spend. "
               "Revenue-level outputs include the lognormal retransformation exp(0.5 x marginal variance). Media share and decomposition use a joint all-media-off run; per-channel contributions are scaled so they sum to it.",
               f"Decision labels use the 90% interval of marginal profit per $ at {GROSS_MARGIN:.0%} margin: Scale / Reduce when it is entirely above / below zero; Reduce (low confidence) when the posterior is prior-driven but even the optimistic bound is below zero; "
@@ -1040,7 +1079,10 @@ def build_pdf(R, path):
     for t in ["Limited history limits how well seasonality can be learned.",
               "Spend, promotions and seasonality move together, so some normal sales can be credited to ads.",
               "No experiment has calibrated these numbers: every ROI is a model estimate.",
-              "Anything not in the data (for example email volume) cannot be controlled for."]:
+              "Anything not in the data (for example email volume) cannot be controlled for.",
+              f"This report uses ONE holdout split (starting {HOLDOUT_START}), covering only one prior peak "
+              "season. Re-run with --holdout-months set to a few different values and compare verdicts "
+              "before trusting this FAIL/PASS label on its own."]:
         y = para(fig, y, "- " + t, size=8, width=124)
     y = heading(fig, y, 'Recommended next steps')
     steps = []
