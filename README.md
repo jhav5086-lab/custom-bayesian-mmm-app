@@ -44,6 +44,9 @@ If you apply a gross margin and the forecast check doesn't fail, it adds profit 
 - ROI figures are model estimates that have not been calibrated with geo-lift tests.
 - Branded and non-branded search are not separated unless they are separate spend columns.
 - The app does not yet let you add extra controls such as competitor activity.
+- Two or more years is the minimum. With one prior peak season (for example one Black Friday) in the training data, holiday effects are not learned reliably, and the holdout test will often fail.
+- Total ROAS assumes a channel is switched off completely, which goes beyond the spend seen in the data. Marginal ROAS is better supported, so decisions use it.
+- A channel whose spend is a commission on its own sales (affiliate) can be modelled by choice, but its ROI is then labelled non-causal and it is never scaled.
 - The Google Meridian cross-check is a separate script and does not run in the app.
 
 ---
@@ -55,13 +58,17 @@ These checks reduce the risk of misleading ROI figures. They do not remove it.
 1. **Affiliate handling:** channels that look commission-paid (such as affiliate) are left out by default, because their spend follows revenue.
 2. **Uncertainty flags:** prior-driven or very wide estimates are flagged. With a margin applied, they are never labelled `Scale`.
 3. **Out-of-sample validation:** the most recent months are held out (by default, from the start of the month five months before the end) and graded `PASS`, `MARGINAL` or `FAIL`. On `FAIL`, decision labels and budget pages are withheld.
-4. **Diminishing returns only:** the Hill slope is limited to values below 1.
+4. **A PASS has to be earned:** it is capped at `MARGINAL` (shown as "directional") for draft (`dev`) runs, failed sampling checks, or a forecast that is no better than a model with no advertising at all.
+5. **Diminishing returns by default:** the Hill slope is limited by `--hill-max` (default 1, concave only).
+6. **Commission-type channels:** if you choose to model one, it is flagged as non-causal and cannot be scaled or given more budget.
+7. **No fake optimisation:** if no channel's return is identified, the optimiser makes no move.
 
 ---
 
 ## ✨ Features
 
-- Automatic column mapping for spend, revenue, promotions, promo descriptions, holidays and discounts
+- Column mapping screen: the app guesses your columns, you confirm or correct them before running
+- Downloadable sample file to try the app
 - Platform attribution analysis: claimed revenue share, monthly ROAS, spend against revenue
 - Channel ROAS and marginal ROAS with 90% intervals
 - Response curves, carry-over (adstock) and revenue decomposition
@@ -81,7 +88,7 @@ Upload a CSV with one row per day.
 | Media spend (one per channel) | Yes | `search_spend` |
 | Platform revenue (one per channel) | No, needed for the attribution analysis | `search_revenue` |
 | Promotion type | No | `promo` |
-| Promotion description | No | `Descriptor` |
+| Promotion description | No | `Descriptor` (combined with the promotion type into one control, so descriptions that repeat fewer than 8 days fall back to the type) |
 | Holiday | No | `holiday` |
 | Discount | No | `discount` |
 
@@ -109,6 +116,7 @@ graph TD
 | `eda.py` | Platform attribution analysis |
 | `mmm_pipeline.py` | Model, validation and PDF report |
 | `meridian_check.py` | Optional cross-check against Google Meridian |
+| `tests/test_adapter.py` | Checks for column detection and data validation (`python -m pytest tests -q`) |
 
 ---
 
@@ -141,6 +149,7 @@ Check `config.json` before running. Add `--margin 0.50` (your real margin) for t
 | Commission channels | App or `config.json` | Excluded by default |
 | COVID or other shock date | `shock_start` in `config.json` | Command line only |
 | Holdout length | `--holdout-months` | Try several values to test stability |
+| Hill slope limit | `--hill-max` | 1 = concave only (default). 2 allows S-shaped curves |
 
 ---
 
