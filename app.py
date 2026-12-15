@@ -6,6 +6,7 @@ import sys
 import tempfile
 import json
 from adapter import guess_config
+from eda import render_eda
 
 # --- Page Configuration ---
 st.set_page_config(page_title="Bayesian MMM Engine", page_icon="📊", layout="wide")
@@ -19,7 +20,9 @@ with st.sidebar:
     uploaded_file = st.file_uploader("Upload your raw data (CSV)", type=["csv"])
     
     st.header("2. Model Settings")
-    margin = st.slider("Gross Margin (%)", min_value=10, max_value=90, value=50, step=5) / 100
+    use_margin = st.checkbox("Apply gross margin (profit view)", value=False,
+                             help="Off: revenue returns only. On: break-even, profit, decisions and budget scenarios.")
+    margin = st.slider("Gross Margin (%)", 10, 90, 50, 5) / 100 if use_margin else None
     mode = st.selectbox("Sampling Mode", ["dev", "full"], index=0, help="Dev is faster (fewer draws). Full is for production reports.")
     
     st.header("3. Channel Treatment")
@@ -32,6 +35,11 @@ with st.sidebar:
     
     st.divider()
     run_button = st.button("🚀 Run MMM Engine", type="primary", use_container_width=True)
+
+# --- Platform-attributed EDA (before modelling) ---
+if uploaded_file is not None:
+    with st.expander("🔎 Platform-attributed revenue: exploratory analysis", expanded=True):
+        render_eda(uploaded_file.getvalue())
 
 # --- Main App Logic ---
 def run_model(data_bytes):
@@ -65,8 +73,9 @@ def run_model(data_bytes):
                "--csv", input_path, 
                "--config", config_path,
                "--mode", mode, 
-               "--margin", str(margin), 
                "--out", out_dir]
+        if margin is not None:
+            cmd += ["--margin", str(margin)]
         
         process = subprocess.run(cmd, capture_output=True, text=True)
         if process.returncode != 0:
@@ -79,7 +88,7 @@ def run_model(data_bytes):
         with open(os.path.join(out_dir, "validation.json")) as f:
             val = json.load(f)
 
-        return {"val": val, "roi": pd.read_csv(os.path.join(out_dir, "roi_posterior.csv")),
+        return {"margin": margin, "val": val, "roi": pd.read_csv(os.path.join(out_dir, "roi_posterior.csv")),
                 "scen": pd.read_csv(os.path.join(out_dir, "scenarios.csv")),
                 "pdf": pdf}
 
@@ -123,11 +132,13 @@ elif result:
         st.dataframe(display_df.round(2), use_container_width=True, hide_index=True)
     with col2:
         st.subheader("Budget Scenarios")
-        if failed:
-            st.write("Hidden because the forecast test failed.")
-        display_scen = scen_df[["scenario", "d_profit_median", "P_profit_gt_0", "note"]].copy()
-        display_scen.columns = ["Scenario", "Δ Profit", "P(Profit>0)", "Note"]
-        if not failed:
+        show_scen = not failed and result["margin"] is not None
+        if not show_scen:
+            st.write("Hidden because the forecast test failed." if failed
+                     else "Apply a gross margin to see profit scenarios.")
+        if show_scen:
+            display_scen = scen_df[["scenario", "d_profit_median", "P_profit_gt_0", "note"]].copy()
+            display_scen.columns = ["Scenario", "Δ Profit", "P(Profit>0)", "Note"]
             st.dataframe(display_scen.round(2), use_container_width=True, hide_index=True)
 
     st.header("Downloads")
