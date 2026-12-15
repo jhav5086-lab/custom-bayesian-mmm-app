@@ -95,4 +95,4 @@ def render_eda(data_bytes):
         st.caption("Platform attribution shows what each platform claims, not what the ads caused. "
                    "Claims can overlap, and a high correlation can simply mean spend follows demand.")
     except Exception as e:      # EDA must never block the model run
-        st.warning(f"Could not build the platform analysis: {e}")E
+        st.warning(f"Could not build the platform analysis: {e}")
