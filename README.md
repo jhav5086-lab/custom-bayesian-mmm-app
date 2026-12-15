@@ -147,7 +147,7 @@ Check `config.json` before running. Add `--margin 0.50` (your real margin) for t
 | Gross margin | App checkbox or `--margin` | Optional, off by default |
 | Sampling mode | App or `--mode` | `dev` for drafts, `full` for reports |
 | Commission channels | App or `config.json` | Excluded by default |
-| COVID or other shock date | `shock_start` in `config.json` | Command line only |
+| COVID or other shock date | App checkbox, or `shock_start` in `config.json` | Set it if your data includes a disruption such as March 2020 |
 | Holdout length | `--holdout-months` | Try several values to test stability |
 | Hill slope limit | `--hill-max` | 1 = concave only (default). 2 allows S-shaped curves |
 
