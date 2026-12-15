@@ -60,7 +60,7 @@ def mapping_panel(columns):
         promo = pick("Promotion type (optional)", guess["promo"])
         descriptor = pick("Promotion description (optional)", guess["descriptor"])
         holiday = pick("Holiday (optional)", guess["holiday"])
-        with c3:
+    with c3:
         discount = pick("Discount (optional)", guess["discount"])
         use_shock = st.checkbox("There was a one-off disruption (e.g. COVID)", value=False)
         shock = str(st.date_input("Disruption start date", value=None)) if use_shock else None
