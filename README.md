@@ -2,7 +2,7 @@
 
 # 📊 Custom Bayesian Marketing Mix Model (MMM) Engine
 
-**A generalized Bayesian MMM pipeline that calculates channel ROI, simulates budget scenarios, and generates executive PDF reports.**
+**A generalized Bayesian MMM pipeline that estimates channel ROI and generates PDF reports, with an optional profit view.**
 
 [![Live Demo](https://img.shields.io/badge/🚀_Live_Demo-Try_it_now-FF4B4B?style=for-the-badge&logo=streamlit&logoColor=white)](https://custom-bayesian-mmm-app-pqgbeofwiuq7dbfwajjxn3.streamlit.app/)
 [![Python](https://img.shields.io/badge/Python-3.10+-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
@@ -15,7 +15,7 @@
 ## 📑 Table of Contents
 
 - [Overview](#-overview)
-- [Current Limitations](#-current-limitations)
+- [Current Limitations](#️-current-limitations)
 - [The "Guardrail" Architecture](#️-the-guardrail-architecture)
 - [Features](#-features)
 - [Data Inputs](#-data-inputs)
@@ -23,41 +23,133 @@
 - [Quick Start](#-quick-start)
 - [Configuration](#️-configuration)
 - [Tech Stack](#-tech-stack)
+- [License](#-license)
 
 ---
 
 ## 📌 Overview
 
-Traditional MMM tools are often black boxes that output point estimates and confidently recommend scaling channels even when the data is confounded. 
+Traditional MMM tools are often black boxes that output point estimates and confidently recommend scaling channels even when the data is confounded.
 
-This application is a **fully custom, end-to-end Bayesian simulation engine** built for data scientists and marketing analysts. It ingests daily time-series data, applies geometric adstock and Hill saturation, fits an AR(1) time-series model using MCMC sampling, and outputs channel-level marginal ROAS, budget optimization scenarios, and a 10-page automated PDF report.
+This application is a custom Bayesian MMM engine for data scientists and marketing analysts. It applies geometric adstock and Hill saturation to daily data and fits an AR(1) time-series model using MCMC. It reports channel ROAS, marginal ROAS and a PDF report, and explores platform-attributed revenue before modelling.
 
-The engine features a generalized data adapter, meaning it can ingest arbitrary CSVs and dynamically map columns for media spend, revenue, promotions, and holidays.
+If you apply a gross margin and the forecast check doesn't fail, it adds profit figures, decision labels and budget scenarios.
 
 ---
 
 ## ⚠️ Current Limitations
 
-- The engine requires daily-continuous data with at least 450 days (two years is better) to learn seasonality and adstock.
-- Requires a Date column, a Total Revenue column, and between 2 and 6 media spend columns. 
-- ROI figures are model estimates that have not been calibrated with real-world geo-lift tests.
-- While it includes a cross-check script for Google Meridian, the Streamlit app only runs the custom PyMC engine to conserve memory on the free cloud tier.
+- Needs daily data with no gaps and at least 450 days (two years is better).
+- Needs a date column, a total revenue column and 2 to 6 modelled media channels.
+- ROI figures are model estimates that have not been calibrated with geo-lift tests.
+- Branded and non-branded search are not separated unless they are separate spend columns.
+- The app does not yet let you add extra controls such as competitor activity.
+- The Google Meridian cross-check is a separate script and does not run in the app.
 
 ---
 
 ## 🛡️ The "Guardrail" Architecture
 
-This prototype includes checks for two common MMM problems, **endogeneity** and **collinearity**. They reduce the risk of hallucinated ROIs but do not remove it.
+These checks reduce the risk of misleading ROI figures. They do not remove it.
 
-1. **Affiliate Handling:** Channels marked as "commission" (e.g., Affiliate) are treated as not causal by default, because their spend is a direct function of revenue.
-2. **Uncertainty Flags:** Channels with very wide posterior intervals or prior-driven estimates are labelled `Inconclusive` or `Reduce (low confidence)`. The model will not recommend scaling a channel it cannot statistically identify.
-3. **True Out-of-Sample Validation:** The pipeline trains on historical data and strictly evaluates on unseen future months (holding out the last 5 months), assigning a `PASS`, `MARGINAL`, or `FAIL` forecasting grade. If the model fails the holdout, the PDF report explicitly warns the user not to make budget decisions based on the results.
+1. **Affiliate handling:** channels that look commission-paid (such as affiliate) are left out by default, because their spend follows revenue.
+2. **Uncertainty flags:** prior-driven or very wide estimates are flagged. With a margin applied, they are never labelled `Scale`.
+3. **Out-of-sample validation:** the most recent months are held out (by default, from the start of the month five months before the end) and graded `PASS`, `MARGINAL` or `FAIL`. On `FAIL`, decision labels and budget pages are withheld.
+4. **Diminishing returns only:** the Hill slope is limited to values below 1.
+
+---
+
+## ✨ Features
+
+- Automatic column mapping for spend, revenue, promotions, promo descriptions, holidays and discounts
+- Platform attribution analysis: claimed revenue share, monthly ROAS, spend against revenue
+- Channel ROAS and marginal ROAS with 90% intervals
+- Response curves, carry-over (adstock) and revenue decomposition
+- Optional profit view with break-even, decisions, scenarios and budget optimisation
+- Downloadable PDF report and ROI CSV
+
+---
+
+## 📂 Data Inputs
+
+Upload a CSV with one row per day.
+
+| Column | Required | Example |
+|---|---|---|
+| Date | Yes | `date` |
+| Total revenue | Yes | `Total_Revenue` |
+| Media spend (one per channel) | Yes | `search_spend` |
+| Platform revenue (one per channel) | No, needed for the attribution analysis | `search_revenue` |
+| Promotion type | No | `promo` |
+| Promotion description | No | `Descriptor` |
+| Holiday | No | `holiday` |
+| Discount | No | `discount` |
+
+---
+
+## 🏗️ Architecture
 
 ```mermaid
 graph TD
-    A[Raw Daily Data] --> B(PyMC/JAX Bayesian Engine)
-    B --> C[Posterior Draws]
-    C --> D[ROI / mROAS Calculations]
-    D --> E{Identifiability Checks}
-    E -->|Identified| F["Scale / Hold"]
-    E -->|Prior-driven| G["Inconclusive"]
+    A[Raw Daily Data] --> P[Platform Attribution EDA]
+    A --> B[PyMC / NumPyro Engine]
+    B --> C[ROAS and marginal ROAS]
+    B --> H{Holdout check}
+    C --> M{Margin applied?}
+    H --> M
+    M -->|No| R[Revenue view only]
+    M -->|Yes, but FAIL| D[Diagnostic only]
+    M -->|Yes, PASS or MARGINAL| F[Decisions and budget scenarios]
+```
+
+| File | Purpose |
+|---|---|
+| `app.py` | Streamlit interface |
+| `adapter.py` | Column mapping and data checks |
+| `eda.py` | Platform attribution analysis |
+| `mmm_pipeline.py` | Model, validation and PDF report |
+| `meridian_check.py` | Optional cross-check against Google Meridian |
+
+---
+
+## 🚀 Quick Start
+
+```bash
+git clone https://github.com/jhav5086-lab/custom-bayesian-mmm-app.git
+cd custom-bayesian-mmm-app
+pip install -r requirements.txt
+streamlit run app.py
+```
+
+Command line:
+
+```bash
+python -c "import json, pandas as pd; from adapter import guess_config; json.dump(guess_config(list(pd.read_csv('data.csv').columns)), open('config.json','w'), indent=2)"
+python mmm_pipeline.py --csv data.csv --config config.json --mode full --out mmm_output
+```
+
+Check `config.json` before running. Add `--margin 0.50` (your real margin) for the profit view.
+
+---
+
+## ⚙️ Configuration
+
+| Setting | Where | Notes |
+|---|---|---|
+| Gross margin | App checkbox or `--margin` | Optional, off by default |
+| Sampling mode | App or `--mode` | `dev` for drafts, `full` for reports |
+| Commission channels | App or `config.json` | Excluded by default |
+| COVID or other shock date | `shock_start` in `config.json` | Command line only |
+| Holdout length | `--holdout-months` | Try several values to test stability |
+
+---
+
+## 🧰 Tech Stack
+
+Python, Streamlit, PyMC, NumPyro (JAX), ArviZ, pandas, NumPy, SciPy and Matplotlib.
+
+---
+
+## 📄 License
+
+Proprietary. See [LICENSE](LICENSE).
