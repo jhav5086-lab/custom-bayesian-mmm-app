@@ -34,7 +34,10 @@ def adapt(csv, cfg):
     check(not missing, f"These columns are in the config but not in the file: {missing}")
 
     try:
-        date = pd.to_datetime(raw[cfg['date']], format='mixed', dayfirst=cfg.get('dayfirst', False))
+        col = raw[cfg['date']]
+        # ISO dates (YYYY-MM-DD) are unambiguous: day-first must not swap their month and day
+        iso = col.astype(str).str.match(r'^\s*\d{4}-\d{1,2}-\d{1,2}').all()
+        date = pd.to_datetime(col, format='mixed', dayfirst=bool(cfg.get('dayfirst', False)) and not iso)
     except (ValueError, TypeError) as e:
         raise ValueError(f"Could not read '{cfg['date']}' as dates ({e}). Check that it is the date column.") from None
     order = np.argsort(date.values, kind='stable')
