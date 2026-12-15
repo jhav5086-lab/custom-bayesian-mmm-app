@@ -21,7 +21,8 @@ def check(ok, message):
 
 def adapt(csv, cfg):
     raw = pd.read_csv(csv)
-    wanted = [cfg.get(k) for k in ('date', 'revenue', 'promo', 'holiday', 'discount')] + list(cfg.get('controls', []))
+    # FIX (#6): added cfg.get('descriptor') to the required-columns check
+    wanted = [cfg.get(k) for k in ('date', 'revenue', 'promo', 'descriptor', 'holiday', 'discount')] + list(cfg.get('controls', []))
     for c in cfg['channels']:
         wanted += [c.get('spend'), c.get('platform_revenue')]
     missing = [w for w in wanted if w and w not in raw.columns]
@@ -50,13 +51,17 @@ def adapt(csv, cfg):
             return pd.Series('', index=d.index)
         s = raw[col].fillna('').astype(str).str.strip().str.lower().str.replace('’', "'")
         return s.where(~s.isin(NORMAL), '')
-    d['DAY TYPE'], d['Holiday'] = labels(cfg.get('promo')), labels(cfg.get('holiday'))
+    # FIX (#6): now also carries Descriptor through as its own labeled column
+    d['DAY TYPE'], d['Descriptor'], d['Holiday'] = labels(cfg.get('promo')), labels(cfg.get('descriptor')), labels(cfg.get('holiday'))
     if cfg.get('discount'):
         d['discount'] = num(raw[cfg['discount']]).fillna(0)
+    # FIX (Flaw C): ctl: columns are no longer standardized here on full-data stats.
+    # We keep the raw numeric value and standardize later in calendar_controls()
+    # using fit_mask only, the same way 'discount' already does it below.
     for col in cfg.get('controls', []):
         x = num(raw[col])
         check(x.notna().all(), f"{col} has blank or non-numeric values.")
-        d[f'ctl:{col}'] = (x - x.mean()) / (x.std() or 1)
+        d[f'ctl:{col}'] = x
     return d
 
 
@@ -81,11 +86,27 @@ def calendar_controls(d, fit_mask=None, groups=None):
     C['promo:other'] = ((promo != '') & ~promo.isin(own)).astype(float)
     C['post_promo'] = ((promo != '').shift(1, fill_value=False) & (promo == '')).astype(float)
 
+    # FIX (#6): Descriptor-based promo-intensity dummies, built the same way as
+    # DAY TYPE above but as an *additional* layer, so intensity differences within
+    # the same DAY TYPE (e.g. Sale+Clearance vs Sale+GWP) get their own control
+    # instead of leaking into SEA/SOC.
+    if 'Descriptor' in d.columns:
+        descr = d['Descriptor']
+        dcounts = descr[fit & (descr != '').values].value_counts()
+        down = sorted(dcounts[dcounts >= MIN_PROMO_DAYS].index)
+        for name in down:
+            C[f'descr:{name}'] = (descr == name).astype(float)
+        C['descr:other'] = ((descr != '') & ~descr.isin(down)).astype(float)
+
     for c in d.columns:
         if c == 'discount':
             C[c] = d[c] / (d.loc[fit, c].abs().max() or 1)
         elif c.startswith('ctl:'):
-            C[c] = d[c]
+            # FIX (Flaw C): standardize using fit-mask-only mean/std, not full data.
+            # Prevents holdout-window scale from leaking into the training stats.
+            mu = d.loc[fit, c].mean()
+            sd = d.loc[fit, c].std() or 1
+            C[c] = (d[c] - mu) / sd
     return C.loc[:, C[fit].std() > 0]
 
 
@@ -103,8 +124,10 @@ def guess_config(columns):
         plat = next((c for c in columns if re.fullmatch(rf'(?i)(p_)?{re.escape(name)}[_ ]?(platform[_ ]?)?revenue', c)), None)
         channels.append({'name': name, 'spend': col, 'platform_revenue': plat,
                          'commission': bool(re.search(r'(?i)^aff|affiliate|commission', name))})
+    # FIX (#6): guess_config now also tries to find a Descriptor-like column
     return {'date': find('date', 'day', avoid=('type',)), 'revenue': find('total_revenue') or find('revenue', 'sales'),
-            'promo': find('day type', 'day_type', 'promo'), 'holiday': find('holiday'), 'discount': find('discount'),
+            'promo': find('day type', 'day_type', 'promo'), 'descriptor': find('descriptor', 'desc'),
+            'holiday': find('holiday'), 'discount': find('discount'),
             'channels': channels, 'controls': [], 'shock_start': None, 'dayfirst': False}
 
 
