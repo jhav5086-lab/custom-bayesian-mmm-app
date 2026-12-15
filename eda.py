@@ -3,6 +3,7 @@ import io
 
 import matplotlib
 matplotlib.use("Agg")
+import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -11,8 +12,8 @@ import streamlit as st
 from adapter import adapt, guess_config
 
 
-def prepare(data_bytes):
-    cfg = guess_config(list(pd.read_csv(io.BytesIO(data_bytes), nrows=5).columns))
+def prepare(data_bytes, cfg=None):
+    cfg = cfg or guess_config(list(pd.read_csv(io.BytesIO(data_bytes), nrows=5).columns))
     d = adapt(io.BytesIO(data_bytes), cfg).set_index("date")
     names = [c["name"] for c in cfg["channels"] if c.get("platform_revenue")]
     spend = d[[f"P_{n}_NetSpend" for n in names]].set_axis(names, axis=1)
@@ -37,6 +38,13 @@ def full_periods(data, rule, days):
     return grouped.sum()[grouped.size() >= (days if days else grouped.size().index.days_in_month)]
 
 
+def tidy_dates(ax):
+    """Few, readable date labels (the default ones overlap on long histories)."""
+    loc = mdates.AutoDateLocator(minticks=3, maxticks=7)
+    ax.xaxis.set_major_locator(loc)
+    ax.xaxis.set_major_formatter(mdates.ConciseDateFormatter(loc))
+
+
 def figures(names, spend, revenue, total):
     colors = plt.get_cmap("tab10").colors
     monthly_rev = full_periods(revenue, "MS", None)
@@ -49,6 +57,7 @@ def figures(names, spend, revenue, total):
                  labels=names + ["Not attributed"], colors=list(colors[:len(names)]) + ["#cccccc"])
     ax.set_title("Monthly revenue: claimed by platforms vs the rest")
     ax.legend(ncol=4, fontsize=8, frameon=False)
+    tidy_dates(ax)
     out.append(fig)
 
     fig, ax = plt.subplots(figsize=(10, 4))
@@ -57,6 +66,7 @@ def figures(names, spend, revenue, total):
         ax.plot(roas.index, roas[n], marker="o", ms=3, label=n, color=colors[i])
     ax.set_title("Monthly platform-reported ROAS")
     ax.legend(ncol=4, fontsize=8, frameon=False)
+    tidy_dates(ax)
     out.append(fig)
 
     rows = len(names)
@@ -69,17 +79,20 @@ def figures(names, spend, revenue, total):
         left.plot(weekly_rev.index, weekly_rev[n], color=colors[i], label="Platform revenue")
         left.set_title(f"{n}: weekly spend and platform revenue")
         left.legend(fontsize=7, frameon=False)
+        tidy_dates(left)
         right.scatter(spend[n], revenue[n], s=6, alpha=0.4, color=colors[i])
         right.set_title(f"{n}: daily (r = {spend[n].corr(revenue[n]):.2f})")
         right.set_xlabel("spend")
+        right.xaxis.set_major_locator(matplotlib.ticker.MaxNLocator(4))
+        right.tick_params(axis="x", labelsize=7)
     fig.tight_layout()
     out.append(fig)
     return out
 
 
-def render_eda(data_bytes):
+def render_eda(data_bytes, cfg=None):
     try:
-        names, spend, revenue, total = prepare(data_bytes)
+        names, spend, revenue, total = prepare(data_bytes, cfg)
         if not names:
             st.info("No platform revenue columns found. Name them like `search_spend` and `search_revenue`.")
             return
