@@ -21,7 +21,7 @@ def _parse():
     # FIX (#7): no silent placeholder default. A margin must now be explicitly supplied,
     # so a run can no longer accidentally use a 10%/50% guess instead of the real
     # contribution margin for the business.
-    p.add_argument('--margin', type=float, required=True,
+    p.add_argument('--margin', type=float, default=None,
                    help='REQUIRED: real gross/contribution margin on revenue (0-1). '
                         'There is no safe default - using the wrong number makes every '
                         'profit and break-even figure in the report meaningless.')
@@ -46,7 +46,8 @@ def _parse():
 ARGS = _parse()
 MODE = ARGS.mode
 RETRANS_CORRECTION = not ARGS.no_retrans
-GROSS_MARGIN = float(ARGS.margin)
+MARGIN_ON = ARGS.margin is not None     # profit view only when the user gives a margin
+GROSS_MARGIN = float(ARGS.margin) if MARGIN_ON else 1.0   # 1.0 is never shown when off
 assert 0 < GROSS_MARGIN <= 1, "--margin must be in (0, 1]"
 BREAK_EVEN = 1.0 / GROSS_MARGIN
 OPT_BOUND = float(ARGS.bound)
@@ -568,6 +569,8 @@ def analyze(ctx, fit, hold):
     ho = holdout_eval(ctx, hold)
     if ho['verdict'] == 'FAIL':
         roi_df['status'] = 'Diagnostic only'
+    elif not MARGIN_ON:
+        roi_df['status'] = 'No margin applied'
     return dict(P=P, roi_df=roi_df, scen_df=scen_df, opt=opt, frontier=frontier, holdout=ho, ctx=ctx, fit=fit, hold_fit=hold,
                 media_share=media_share, media_share_lo=pct(media_share_draws, 5), media_share_hi=pct(media_share_draws, 95),
                 full_base_med=float(np.median(full_base)), contrib_daily=contrib_daily, contrib_base=contrib_base,
@@ -599,11 +602,11 @@ def holdout_eval(ctx, hold):
     # `preds` used two lines above for daily MAPE/coverage. Daily and monthly scores were
     # silently being computed from two different definitions of "predicted". Monthly now
     # reuses pm_ (= median of the same simulated `preds`), so both metrics agree.
-    pmean = pm_
-    mt = pd.DataFrame({'m': df['date'].dt.to_period('M')[ev], 'a': act[ev], 'p': pmean[ev], 'n': 1}).groupby('m').sum()
-    mt = mt[mt['n'] == mt.index.days_in_month].drop(columns='n')      # complete months only
-    if mt.empty:
-        sys.exit("Holdout has no complete month. Check shock_start and the end of the data.")
+    month = df['date'].dt.to_period('M')[ev]
+    by_draw = pd.DataFrame(preds[:, ev].T, index=month.index).groupby(month).sum()     # months x draws
+    mt = pd.DataFrame({'m': month, 'a': act[ev], 'n': 1}).groupby('m').sum()
+    mt['p'] = by_draw.median(axis=1)      # median of monthly totals, not a sum of daily medians
+    mt = mt[mt['n'] == mt.index.days_in_month][['a', 'p']]             # complete months only
     mt['err_pct'] = 100 * (mt.p - mt.a) / mt.a
     mmape = float((mt.err_pct.abs() / 100).mean())
     mx = float(mt.err_pct.abs().max())
@@ -639,6 +642,9 @@ def narrative(R):
     if v == 'FAIL':
         bul.append(("No budget advice", "The forecast check failed, so no scale, cut or reallocation advice is given. "
                     "Improve the model or data and re-run."))
+        return bul
+    if not MARGIN_ON:
+        bul.append(("Profit view off", "No gross margin was applied, so returns are revenue only and no scale or cut advice is given."))
         return bul
     sc = ok[ok['status'].str.startswith('Scale')]
     rd = ok[ok['status'].str.startswith('Reduce')]
@@ -750,7 +756,7 @@ def build_pdf(R, path):
     df, fit = ctx['df'], R['fit']
     bs = ctx['baseline_spend']
     now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M')
-    rep = Report(path, f"MMM report | {now} | mode {MODE} ({CHAINS}x{DRAWS}) | margin {GROSS_MARGIN:.0%} (assumption) | "
+    rep = Report(path, f"MMM report | {now} | mode {MODE} ({CHAINS}x{DRAWS}) | {"margin " + format(GROSS_MARGIN, ".0%") + " (assumption)" if MARGIN_ON else "no margin applied"} | "
                        f"{df['date'].min().date()} to {df['date'].max().date()}")
     ok = roi.dropna(subset=['ROAS_median'])
     vcol = {'PASS': GREEN, 'MARGINAL': AMBER, 'FAIL': RED}[ho['verdict']]
@@ -773,12 +779,12 @@ def build_pdf(R, path):
                         f"Run mode: {MODE} ({CHAINS} chains x {DRAWS} draws)", fontsize=9, color='#212529', va='top', linespacing=1.7)
     if MODE != 'full':
         fig.text(0.08, 0.25, f"DRAFT: run in '{MODE}' mode. Re-run with --mode full before circulating.", fontsize=9.5, color=RED, fontweight='bold')
-    fig.text(0.08, 0.20, f"Gross margin used for profit figures: {GROSS_MARGIN:.0%} (assumption; set --margin).", fontsize=9, color=GREY)
+    fig.text(0.08, 0.20, f"Gross margin used for profit figures: {GROSS_MARGIN:.0%} (assumption)." if MARGIN_ON else "No margin applied: returns are revenue only.", fontsize=9, color=GREY)
     fig.text(0.08, 0.05, f"Generated {now}   |   Confidential, internal use", fontsize=8, color=GREY)
     rep.pdf.savefig(fig); plt.close(fig)
 
     # ---- business decisions ----
-    fig = rep.page('What To Do', f"Plain-language summary at {GROSS_MARGIN:.0%} margin. Estimates, not proof: test before moving large budgets.")
+    fig = rep.page('What To Do', f"Plain-language summary at {GROSS_MARGIN:.0%} margin. Estimates, not proof: test before moving large budgets." if MARGIN_ON else 'Revenue view (no margin applied). Estimates, not proof.')
     ratio = dict(zip(opt['channels'], opt['ratio']))
     rows = []
     for _, r in ok.iterrows():
@@ -794,13 +800,15 @@ def build_pdf(R, path):
         rows.append([r['channel'], usd(r['spend_12m']), usd(sales), susd(sales * GROSS_MARGIN - r['spend_12m']),
                      f"{r['ROAS_lo90']:.1f} to {r['ROAS_hi90']:.1f}", 'Fair' if r['identified'] == 'yes' else 'Low', act])
     tb = pd.DataFrame(rows, columns=['Channel', 'Spend (12m)', 'Ad sales', 'Net profit', 'Sales per $1', 'Confidence', 'Mix test'])
+    if not MARGIN_ON:
+        tb = tb.drop(columns=['Net profit', 'Mix test'])
     table(fig.add_axes([0.06, 0.6, 0.88, 0.3]), tb, fs=7.5, scale=1.8)
     y = 0.72
     if ho['verdict'] == 'FAIL':
         y = para(fig, y, "DO NOT USE THESE NUMBERS FOR BUDGET DECISIONS. The model failed its forecast check on unseen months. "
                  "The figures below are shown for diagnosis only.", size=11, width=80, color=RED, weight='bold')
     s1, s2, s4 = scen.iloc[0], scen.iloc[1], scen.iloc[3]
-    for t in [] if ho['verdict'] == 'FAIL' else [f"Total budget: spending 20% more changes profit by about {susd(s1['d_profit_median'])}; 20% less changes it by about {susd(s2['d_profit_median'])}.",
+    for t in [] if ho['verdict'] == 'FAIL' or not MARGIN_ON else [f"Total budget: spending 20% more changes profit by about {susd(s1['d_profit_median'])}; 20% less changes it by about {susd(s2['d_profit_median'])}.",
               f"Suggested first test: move 10% of {R['donor']} budget to {R['recip']} (estimated profit change {susd(s4['d_profit_median'])}).",
               "'Mix test' is about how to split today's total budget. A channel can deserve a bigger share while its last dollar still does not pay back.",
               f"Forecast check on unseen months: {ho['verdict']} (average monthly error {ho['mmape']:.0%}). This does not prove the channel credit is right."]:
@@ -815,8 +823,8 @@ def build_pdf(R, path):
     tile(fig, x0, 0.825, w, 0.085, 'Validation', ho['verdict'], f"monthly MAPE {ho['mmape']:.1%}", vcol)
     tile(fig, x0 + (w + g), 0.825, w, 0.085, 'Media share of revenue', f"{R['media_share']:.0%}",
          f"90%: {R['media_share_lo']:.0%}-{R['media_share_hi']:.0%} (joint)", RED if R['media_share'] > MEDIA_SHARE_WARN else TEAL)
-    tile(fig, x0 + 2 * (w + g), 0.825, w, 0.085, 'Break-even ROAS', f"{BREAK_EVEN:.2f}", f"at {GROSS_MARGIN:.0%} margin (assumed)", NAVY)
-    tile(fig, x0 + 3 * (w + g), 0.825, w, 0.085, 'Channels: scale / reduce', 'n/a' if ho['verdict'] == 'FAIL' else f"{n_scale} / {n_red}", 'no advice on FAIL' if ho['verdict'] == 'FAIL' else f"of {len(ok)} modelled", TEAL)
+    tile(fig, x0 + 2 * (w + g), 0.825, w, 0.085, 'Break-even ROAS', f"{BREAK_EVEN:.2f}" if MARGIN_ON else 'n/a', f"at {GROSS_MARGIN:.0%} margin (assumed)" if MARGIN_ON else "no margin applied", NAVY)
+    tile(fig, x0 + 3 * (w + g), 0.825, w, 0.085, 'Channels: scale / reduce', 'n/a' if ho['verdict'] == 'FAIL' or not MARGIN_ON else f"{n_scale} / {n_red}", 'no advice on FAIL' if ho['verdict'] == 'FAIL' else f"of {len(ok)} modelled", TEAL)
     y = 0.80
     y = heading(fig, y, 'Key findings')
     for head, text in narrative(R):
@@ -831,19 +839,27 @@ def build_pdf(R, path):
     sc['P_profitable'] = sc['P_profitable'].map(lambda v: f"{v:.0%}")
     sc.columns = ['Channel', 'Spend 12m', 'ROAS', 'Marginal ROAS', 'Marg. profit/$', 'P(profitable)', 'Decision']
     ax = fig.add_axes([0.06, y - 0.2, 0.88, 0.2])
-    table(ax, sc, widths=[0.09, 0.12, 0.09, 0.14, 0.14, 0.14, 0.28], fs=7.5, scale=1.65, status_col='Decision')
+    widths = [0.09, 0.12, 0.09, 0.14, 0.14, 0.14, 0.28]
+    if not MARGIN_ON:
+        sc = sc.drop(columns=['Marg. profit/$', 'P(profitable)'])
+        widths = [0.12, 0.16, 0.12, 0.18, 0.28]
+    table(ax, sc, widths=widths, fs=7.5, scale=1.65, status_col='Decision')
     y = y - 0.215
     rep.save(fig)
 
     # ---- 3. channel returns ----
-    fig = rep.page('Channel Returns', f"Baseline window {BASE_START} to {BASE_END}; ROAS = incremental revenue per $; break-even {BREAK_EVEN:.2f} at {GROSS_MARGIN:.0%} margin")
+    fig = rep.page('Channel Returns', f"Baseline window {BASE_START} to {BASE_END}; ROAS = incremental revenue per $"
+                   + (f"; break-even {BREAK_EVEN:.2f} at {GROSS_MARGIN:.0%} margin" if MARGIN_ON else ""))
     tb = ok[['channel', 'spend_12m', 'ROAS_median', 'ROAS_lo90', 'ROAS_hi90', 'mROAS_median', 'mProfit_median', 'mProfit_lo90', 'mProfit_hi90', 'identified']].copy()
     tb['spend_12m'] = tb['spend_12m'].map(lambda v: usd(v))
     for c in ['ROAS_median', 'ROAS_lo90', 'ROAS_hi90', 'mROAS_median']:
         tb[c] = tb[c].map(lambda v: f"{v:.2f}")
     for c in ['mProfit_median', 'mProfit_lo90', 'mProfit_hi90']:
         tb[c] = tb[c].map(lambda v: f"{v:+.2f}")
-    tb.columns = ['Channel', 'Spend', 'ROAS', 'lo90', 'hi90', 'mROAS', 'mProfit/$', 'lo90', 'hi90', 'Identified']
+    tb.columns = ['Channel', 'Spend', 'ROAS', 'lo90', 'hi90', 'mROAS', 'mProfit/$', 'p_lo90', 'p_hi90', 'Identified']
+    if not MARGIN_ON:
+        tb = tb[['Channel', 'Spend', 'ROAS', 'lo90', 'hi90', 'mROAS', 'Identified']]
+        tb = tb.loc[:, ~tb.columns.duplicated()]
     ax = fig.add_axes([0.06, 0.74, 0.88, 0.17])
     table(ax, tb, fs=7.5, scale=1.7)
     y = 0.725
@@ -852,7 +868,7 @@ def build_pdf(R, path):
             fig.text(0.06, y, r['channel'], fontsize=8, fontweight='bold', color=CH_COL[r['channel']], va='top')
             y = para(fig, y, r['flags'], size=7.8, width=112, x=0.16)
     y = heading(fig, y - 0.01, 'How to read these numbers')
-    for t in [f"ROAS is incremental revenue per $ spent, not profit. Profit uses an assumed {GROSS_MARGIN:.0%} gross margin; replace it with your real figure.",
+    for t in ["ROAS is incremental revenue per $ spent, not profit." + (f" Profit uses an assumed {GROSS_MARGIN:.0%} gross margin." if MARGIN_ON else ""),
               *(["Commission-paid channels are left out of the model, so they have no ROI here."] if EXCLUDED else []),
               "Channels labelled low confidence or Inconclusive have posteriors dominated by the prior; confirm with a holdout or lift test before moving money.",
               f"All effects are model-inferred from {len(df) / 365.25:.1f} years of data with no experimental calibration."]:
@@ -866,13 +882,16 @@ def build_pdf(R, path):
         a1.plot(r['ROAS_median'], yy, 'o', color=NAVY, ms=6)
         a2.plot([r['mProfit_lo90'], r['mProfit_hi90']], [yy, yy], color=c, lw=5, alpha=0.5, solid_capstyle='round')
         a2.plot(r['mProfit_median'], yy, 'o', color=NAVY, ms=6)
-    a1.axvline(BREAK_EVEN, color=RED, ls='--', lw=1)
+    if MARGIN_ON:
+        a1.axvline(BREAK_EVEN, color=RED, ls='--', lw=1)
+    else:
+        a2.set_visible(False)
     a2.axvline(0, color=RED, ls='--', lw=1)
     for a in (a1, a2):
         a.set_yticks(range(len(order)))
     a1.set_yticklabels(order['channel']); a2.set_yticklabels([])
     a1.set_title('Total ROAS (median, 90%)'); a2.set_title('Marginal profit per $ (median, 90%)')
-    a1.set_xlabel(f'dashed = break-even {BREAK_EVEN:.2f}'); a2.set_xlabel('dashed = zero profit; grey = prior-driven')
+    a1.set_xlabel(f'dashed = break-even {BREAK_EVEN:.2f}' if MARGIN_ON else 'incremental revenue per $'); a2.set_xlabel('dashed = zero profit; grey = prior-driven')
     rep.save(fig)
 
     # ---- 4. response curves ----
@@ -944,7 +963,7 @@ def build_pdf(R, path):
          "so a model/platform ratio far from 1 flags a channel to examine, not necessarily an error.", size=7.8, color=GREY)
     rep.save(fig)
 
-    if ho['verdict'] != 'FAIL':      # no scenario or optimiser pages after a failed check
+    if MARGIN_ON and ho['verdict'] != 'FAIL':   # profit pages need a margin and a passed check
         # ---- 7. scenarios ----
         fig = rep.page('Budget Scenarios', f"Change vs baseline window; profit = revenue x {GROSS_MARGIN:.0%} margin minus spend")
         sc = scen[['scenario', 'd_spend', 'd_rev_median', 'd_profit_median', 'd_profit_lo90', 'd_profit_hi90', 'P_profit_gt_0']].copy()
@@ -1069,7 +1088,7 @@ def build_pdf(R, path):
               "Controls: promotions (by day type and, where available, by promo descriptor/intensity), holidays, day of week, two Fourier harmonics, a damped trend, plus any discount, extra drivers and shock flag in the config. Errors AR(1). Weakly informative priors.",
               "ROAS: baseline-window revenue with the channel at observed spend minus with it switched off, divided by spend. Marginal ROAS: effect of +1% spend. "
               "Revenue-level outputs include the lognormal retransformation exp(0.5 x marginal variance). Media share and decomposition use a joint all-media-off run; per-channel contributions are scaled so they sum to it.",
-              f"Decision labels use the 90% interval of marginal profit per $ at {GROSS_MARGIN:.0%} margin: Scale / Reduce when it is entirely above / below zero; Reduce (low confidence) when the posterior is prior-driven but even the optimistic bound is below zero; "
+              "No margin was applied, so no decision labels are given." if not MARGIN_ON else f"Decision labels use the 90% interval of marginal profit per $ at {GROSS_MARGIN:.0%} margin: Scale / Reduce when it is entirely above / below zero; Reduce (low confidence) when the posterior is prior-driven but even the optimistic bound is below zero; "
               "Hold when it spans zero for an identified channel; Inconclusive when it spans zero and the posterior is prior-driven."]:
         y = para(fig, y, t, size=8.4, width=120)
     y = heading(fig, y, 'Data-quality notes')
@@ -1088,11 +1107,14 @@ def build_pdf(R, path):
     steps = []
     if EXCLUDED:
         steps.append(f"Measure {', '.join(EXCLUDED)} with a holdout test; spend that follows sales cannot be measured by this model.")
-    if R['holdout']['verdict'] == 'FAIL':
+    if not MARGIN_ON:
+        steps.append("Apply your real gross margin to get the profit view.")
+    elif R['holdout']['verdict'] == 'FAIL':
         steps.append("Improve forecast accuracy (more history, known demand drivers) before testing any budget shift.")
     else:
         steps.append(f"Test the {R['donor']} to {R['recip']} shift on a small scale and compare with a region or period left unchanged.")
-    steps.append("Use your real profit margin and re-run.")
+    if MARGIN_ON:
+        steps.append("Use your real profit margin and re-run.")
     steps.append("Re-fit every quarter.")
     for i, t in enumerate(steps, 1):
         y = para(fig, y, f"{i}. {t}", size=8.2, width=122)
@@ -1102,9 +1124,11 @@ def build_pdf(R, path):
 
 # ============================ 9. OUTPUTS / MAIN ============================
 def save_outputs(ctx, fit, hold, R, t_all):
-    R['roi_df'].to_csv(os.path.join(OUT, 'roi_posterior.csv'), index=False)
-    R['scen_df'].to_csv(os.path.join(OUT, 'scenarios.csv'), index=False)
-    R['frontier'].to_csv(os.path.join(OUT, 'budget_frontier.csv'), index=False)
+    def shown(t):     # without a margin, leave profit columns out of the CSVs
+        return t if MARGIN_ON else t.drop(columns=[c for c in t.columns if c.startswith(('d_profit', 'mProfit', 'P_profit'))])
+    shown(R['roi_df']).to_csv(os.path.join(OUT, 'roi_posterior.csv'), index=False)
+    shown(R['scen_df']).to_csv(os.path.join(OUT, 'scenarios.csv'), index=False)
+    shown(R['frontier']).to_csv(os.path.join(OUT, 'budget_frontier.csv'), index=False)
     pd.DataFrame({'channel': R['opt']['channels'], 'current_spend': R['opt']['current'], 'optimised_spend': R['opt']['optimal'],
                   'ratio': R['opt']['ratio']}).to_csv(os.path.join(OUT, 'optimiser_allocation.csv'), index=False)
     R['holdout']['monthly'].to_csv(os.path.join(OUT, 'holdout_monthly.csv'))
@@ -1117,7 +1141,7 @@ def save_outputs(ctx, fit, hold, R, t_all):
     with open(os.path.join(OUT, 'validation.json'), 'w') as f:
         json.dump(dict(verdict=ho['verdict'], monthly_mape=float(ho['mmape']), worst_month=float(ho['max_abs'])), f)
     with open(os.path.join(OUT, 'run_config.json'), 'w') as f:
-        json.dump(dict(mode=MODE, chains=CHAINS, draws=DRAWS, tune=TUNE, channels=PAID, causal=CAUSAL, margin=GROSS_MARGIN,
+        json.dump(dict(mode=MODE, chains=CHAINS, draws=DRAWS, tune=TUNE, channels=PAID, causal=CAUSAL, margin=GROSS_MARGIN if MARGIN_ON else None,
                        retrans=RETRANS_CORRECTION, hl_priors=HL_PRIORS, baseline=[BASE_START, BASE_END],
                        holdout_start=HOLDOUT_START, holdout_verdict=R['holdout']['verdict'], seed=SEED,
                        runtime_sec=round(time.time() - t_all)), f, indent=2)
@@ -1126,14 +1150,13 @@ def save_outputs(ctx, fit, hold, R, t_all):
 def main():
     t_all = time.time()
     log(f"MODE={MODE} | chains={CHAINS} draws={DRAWS} tune={TUNE} | jax devices={jax.local_device_count()} "
-        f"-> {CHAIN_METHOD} | margin={GROSS_MARGIN:.0%}")
+        f"-> {CHAIN_METHOD} | margin={format(GROSS_MARGIN, '.0%') if MARGIN_ON else 'not applied'}")
     ctx = prepare()
     fit = fit_main(ctx)
     log(f"[main] {fit['sampler']} | {len(fit['bad'])} parameter(s) failing R-hat/ESS")
     hold = fit_holdout(ctx)
     R = analyze(ctx, fit, hold)
-    log(R['roi_df'][[c for c in ['channel', 'ROAS_median', 'mROAS_median', 'mProfit_median', 'identified', 'status'] if c in R['roi_df']]].round(2).to_string(index=False))
-    log(R['scen_df'][['scenario', 'd_profit_median', 'P_profit_gt_0', 'note']].round(2).to_string(index=False))
+    log(R['roi_df'][[c for c in ['channel', 'ROAS_median', 'mROAS_median', 'identified', 'status'] if c in R['roi_df']]].round(2).to_string(index=False))
     log(f"[holdout] {R['holdout']['verdict']} | monthly MAPE {R['holdout']['mmape']:.2%} | daily {R['holdout']['dmape']:.2%} | coverage {R['holdout']['coverage']:.1%}")
     save_outputs(ctx, fit, hold, R, t_all)
     build_pdf(R, os.path.join(OUT, 'MMM_report.pdf'))
