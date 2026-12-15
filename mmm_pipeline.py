@@ -15,16 +15,16 @@ warnings.filterwarnings('ignore')
 # ============================ 0. ARGS ============================
 def _parse():
     p = argparse.ArgumentParser(description="Bayesian MMM pipeline")
-    p.add_argument('--csv', default='US_MDL.csv')
+    p.add_argument('--csv', required=True)
     p.add_argument('--out', default='mmm_output')
     p.add_argument('--mode', default='full', choices=['smoke', 'dev', 'full'])
     # FIX (#7): no silent placeholder default. A margin must now be explicitly supplied,
     # so a run can no longer accidentally use a 10%/50% guess instead of the real
     # contribution margin for the business.
     p.add_argument('--margin', type=float, default=None,
-                   help='REQUIRED: real gross/contribution margin on revenue (0-1). '
-                        'There is no safe default - using the wrong number makes every '
-                        'profit and break-even figure in the report meaningless.')
+                   help='OPTIONAL: real gross/contribution margin on revenue (0-1). Without it the run '
+                        'reports revenue returns only (no profit, break-even or decisions). '
+                        'There is no default: a wrong margin makes every profit figure meaningless.')
     p.add_argument('--no-retrans', action='store_true')
     p.add_argument('--hl-prior', action='append', default=[], help='CH:median_days:log_sd, repeatable')
     p.add_argument('--holdout-target-accept', type=float, default=0.97)
@@ -38,6 +38,8 @@ def _parse():
                    help='Months before data end where the holdout window starts. Re-run with '
                         'different values (e.g. 5, 8, 11) for a manual rolling-origin check '
                         'instead of trusting a single fixed split.')
+    p.add_argument('--hill-max', type=float, default=1.0,
+                   help='upper limit of the Hill slope S (1 = concave only; larger allows S-shaped curves)')
     p.add_argument('--bound', type=float, default=0.50, help='optimiser: max +/- change per channel (0.5 = +/-50%%)')
     p.add_argument('--config', required=True, help='column mapping JSON')
     return p.parse_known_args()[0]
@@ -98,7 +100,8 @@ _unknown = set(HL_PRIORS) - {k.lower() for k in PAID}
 if _unknown:
     sys.exit(f"--hl-prior names a channel that is not modelled: {sorted(_unknown)}. Channels: {PAID}")
 EXCLUDED = [c['name'] for c in CFG['channels'] if c.get('commission')]
-CAUSAL = list(PAID)
+COMM_LIKE = [c['name'] for c in CFG['channels'] if c.get('commission_like') and not c.get('commission')]   # commission-type channels the user chose to model
+CAUSAL = [k for k in PAID if k not in COMM_LIKE]      # commission-type channels never receive budget in scenarios or the optimiser
 _last = DATA['date'].max()
 if CFG.get('shock_start'):
     _last = pd.Timestamp(CFG['shock_start']) - pd.Timedelta(days=1)
@@ -117,6 +120,7 @@ RIDGE_CORR = 0.5             # |corr(b_media, hl)| above this -> amplitude/half-
 MEDIA_SHARE_WARN = 0.60
 PLATFORM_RATIO_HI = 2.0      # model credit vs platform-reported revenue: flag if above this or below 1/this
 HOLD_PASS, HOLD_MARGINAL = 0.10, 0.15
+MIN_SKILL = 0.02             # to earn a PASS the model must cut daily error by 2%+ vs a no-media baseline
 
 DQ_NOTES = []
 
@@ -142,6 +146,12 @@ def load_data():
         r = df[f'P_{k}_Revenue']
         if r.std() > 0 and np.corrcoef(df[f'P_{k}_NetSpend'], r)[0, 1] > 0.95:
             DQ_NOTES.append(f"WARNING: {k} spend moves almost exactly with its reported revenue. If it is paid as commission, mark it as commission and re-run.")
+    if COMM_LIKE:
+        DQ_NOTES.append(f"WARNING: {', '.join(COMM_LIKE)} look commission-paid but are modelled by choice. Their spend follows their own sales, so their ROI is not causal. "
+                        "They are labelled prior-driven, cannot be scaled, and can distort the other channels.")
+    if SHOCK_START is None and df['date'].min() < pd.Timestamp('2020-03-01') <= pd.Timestamp('2020-03-15') <= df['date'].max():
+        DQ_NOTES.append("WARNING: the data runs through mid-March 2020 (COVID-19) and no disruption start date is set. "
+                        "Set shock_start (the app has a checkbox) so those days do not distort baseline and media effects.")
     if EXCLUDED:
         DQ_NOTES.append(f"Commission channels left out of the model (spend follows sales, so no causal ROI): {', '.join(EXCLUDED)}. "
                         "Sales they drive are not separated out; they sit in the baseline or in other channels.")
@@ -184,10 +194,11 @@ def prepare():
     spend = {k: df[f'P_{k}_NetSpend'].clip(lower=0).values.astype(float) for k in PAID}
     base_mask = ((df['date'] >= BASE_START) & (df['date'] <= BASE_END)).values
     platform = {k: float(df[f'P_{k}_Revenue'].values[base_mask].sum()) for k in PAID}
+    platform_excl = {k: float(df[f'P_{k}_Revenue'].values[base_mask].sum()) for k in EXCLUDED}
     return dict(df=df, ctrl_names=ctrl_names, y=y, spend=spend,
                 LAG_FULL=[make_lagmat(spend[k]) for k in PAID], base_mask=base_mask,
                 baseline_spend={k: float(spend[k][base_mask].sum()) for k in PAID},
-                Xs_full=Xs, platform_rev=platform,
+                Xs_full=Xs, platform_rev=platform, platform_excl=platform_excl,
                 actual_base_rev=float(df['Total_Revenue'].values[base_mask].sum()))
 
 
@@ -233,7 +244,7 @@ def build_and_fit(spend_dict, Xs, yv, K_prior, train_idx, draws, tune, target_ac
         # produced the unstable, specification-dependent SOC curve (S jumping 1.56 -> 2.16
         # between otherwise-similar runs). Beta(2,2) is bounded on (0,1): concave/diminishing-
         # returns saturation only, median 0.5, same prior weight at both ends.
-        S = pm.Beta('S', alpha=2.0, beta=2.0, shape=n_ch)
+        S = pm.Deterministic('S', ARGS.hill_max * pm.Beta('S_raw', alpha=2.0, beta=2.0, shape=n_ch))
         media = pt.zeros(len(y_tr))
         for i, k in enumerate(PAID):
             a_i = (1.0 - lam[i]) * pt.dot(lags[k], lam[i] ** powers)
@@ -443,7 +454,10 @@ def analyze(ctx, fit, hold):
         ratio_k = inc_k / plat_k if plat_k > 0 else np.nan
         if plat_k > 0 and (ratio_k > PLATFORM_RATIO_HI or ratio_k < 1 / PLATFORM_RATIO_HI):
             flags.append(f"model credits {ratio_k:.1f}x the platform-reported revenue; reconcile before moving budget")
-        if weak:
+        if k in COMM_LIKE:
+            weak = True
+            flags.append("commission-type channel: spend follows its own sales, so this ROI is not causal; diagnostic only")
+        if weak and why:
             flags.append("prior-driven: " + why)
         rows.append(dict(
             channel=k, spend_12m=int(bs[k]),
@@ -473,7 +487,8 @@ def analyze(ctx, fit, hold):
     recip = max(cand, key=lambda k: np.median(all_mroi[k]))
     weak_involved = [c for c in (donor, recip) if ident.get(c) != 'yes']
     s3_note = f"LOW CONFIDENCE: involves prior-driven channel {'/'.join(weak_involved)}" if weak_involved else ''
-    fixed_note = f"commission channels not modelled: {', '.join(EXCLUDED)}" if EXCLUDED else ''
+    fixed_note = "; ".join(x for x in (f"commission channels not modelled: {', '.join(EXCLUDED)}" if EXCLUDED else '',
+                                        f"commission-type channels held fixed: {', '.join(COMM_LIKE)}" if COMM_LIKE else '') if x)
 
     def realloc(frac):
         return {donor: 1 - frac, recip: 1.0 + frac * bs[donor] / bs[recip]}
@@ -521,13 +536,17 @@ def analyze(ctx, fit, hold):
     sim_scale = float(np.mean(sim_sel(np.ones(len(ci)))))              # ~1e7: normalise so SLSQP sees an O(1) objective
 
     cap_weak = [ident.get(k) == 'yes' for k in ck]
+    no_ident = not any(cap_weak)      # no channel is identified: nothing can safely receive more budget
 
     def optimise(total_mult):
+        if no_ident:      # the 'may be cut, not increased' caps leave no feasible move; do not relax them
+            return np.full(len(ci), total_mult), 0, 0
         lo_v = np.full(len(ci), max(0.0, 1 - OPT_BOUND))
-        hi_v = np.array([1 + OPT_BOUND if c else 1.0 for c in cap_weak])      # prior-driven channels: may be cut, not increased
+        # prior-driven channels may be cut, and may grow only in step with the total budget (never faster);
+        # identified channels may move up to the bound. Every cap is at least the total multiplier, so a larger
+        # total budget is always feasible without letting prior-driven channels take extra money.
+        hi_v = np.array([max(1 + OPT_BOUND, total_mult) if c else max(1.0, total_mult) for c in cap_weak])
         tot = total_mult * b0.sum()
-        if tot > np.dot(hi_v, b0) - 1e-6:                                      # infeasible with caps -> relax them
-            hi_v = np.full(len(ci), 1 + OPT_BOUND)
         if tot < np.dot(lo_v, b0) + 1e-6:
             lo_v = np.zeros(len(ci))
 
@@ -552,7 +571,7 @@ def analyze(ctx, fit, hold):
     r_opt, ok, n_st = optimise(1.0)
     opt_scale = {k: float(r_opt[j]) for j, k in enumerate(ck)}
     d_rev_o, d_sp_o, d_pr_o = outcome(opt_scale)
-    opt = dict(channels=ck, current=b0, optimal=r_opt * b0, ratio=r_opt, ok=ok, n_starts=n_st,
+    opt = dict(channels=ck, current=b0, optimal=r_opt * b0, ratio=r_opt, ok=ok, n_starts=n_st, optimised=not no_ident,
                d_rev=(float(np.median(d_rev_o)), pct(d_rev_o, 5), pct(d_rev_o, 95)),
                d_profit=(float(np.median(d_pr_o)), pct(d_pr_o, 5), pct(d_pr_o, 95)),
                p_profit=float(np.mean(d_pr_o > 0)), bound=OPT_BOUND, capped=[k for k, c in zip(ck, cap_weak) if not c])
@@ -567,6 +586,18 @@ def analyze(ctx, fit, hold):
 
     # ---- holdout (true out-of-sample) ----
     ho = holdout_eval(ctx, hold)
+    caps = []                    # reasons a PASS cannot be trusted; they cap it at MARGINAL
+    if MODE != 'full':
+        caps.append(f"draft run ('{MODE}' mode): too few chains and draws to trust the sampler")
+    if len(fit['bad']) or fit['sampler']['divergences'] > 0:
+        caps.append("main fit failed sampling checks (R-hat, ESS or divergences)")
+    if ho['low_ess'] or ho['sampler']['divergences'] > 0:
+        caps.append("holdout fit failed sampling checks")
+    if ho['skill'] < MIN_SKILL:
+        caps.append(f"forecast is not clearly better than a no-media baseline (daily MAPE {ho['dmape']:.1%} vs {ho['base_dmape']:.1%}), so this test cannot show that media adds anything")
+    ho['caps'] = caps
+    if ho['verdict'] == 'PASS' and caps:
+        ho['verdict'] = 'MARGINAL'
     if ho['verdict'] == 'FAIL':
         roi_df['status'] = 'Diagnostic only'
     elif not MARGIN_ON:
@@ -611,10 +642,17 @@ def holdout_eval(ctx, hold):
     mmape = float((mt.err_pct.abs() / 100).mean())
     mx = float(mt.err_pct.abs().max())
     flip = bool((np.sign(mt.err_pct) != np.sign(mt.err_pct.iloc[0])).any())
+    # no-media baseline: same controls, plain least squares on the training days, scored on the same test days
+    tr = ~test
+    Xb = np.c_[np.ones(len(df)), Xs_tr]
+    coef = np.linalg.lstsq(Xb[tr], np.log(act)[tr], rcond=None)[0]
+    base_pred = np.exp(Xb @ coef)
+    base_dmape = float(np.mean(np.abs(base_pred[ev] - act[ev]) / act[ev]))
+    skill = 1.0 - dmape / base_dmape if base_dmape > 0 else 0.0
     verdict = 'PASS' if (mmape <= HOLD_PASS and mx <= 20) else ('MARGINAL' if (mmape <= HOLD_MARGINAL and mx <= 30) else 'FAIL')
     pred_df = pd.DataFrame({'date': df['date'].values[ev], 'actual': act[ev], 'pred_median': pm_[ev],
                             'pred_lo90': plo[ev], 'pred_hi90': phi_[ev]})
-    return dict(verdict=verdict, dmape=dmape, mmape=mmape, coverage=cov, max_abs=mx, sign_flip=flip, monthly=mt,
+    return dict(verdict=verdict, base_dmape=base_dmape, skill=skill, caps=[], dmape=dmape, mmape=mmape, coverage=cov, max_abs=mx, sign_flip=flip, monthly=mt,
                 n_days=int(ev.sum()), pred_df=pred_df, trend=hold['trend_coef'], sampler=hold['sampler'], low_ess=hold['low_ess'])
 
 
@@ -627,6 +665,8 @@ def narrative(R):
     bul.append(("Validation", f"{v}: on {HOLDOUT_START}+ unseen months, monthly MAPE {ho['mmape']:.1%} (worst month {ho['max_abs']:.0f}%), "
                 f"daily MAPE {ho['dmape']:.0%}, 90% interval coverage {ho['coverage']:.0%}."
                 + (" Monthly errors change sign across the window, so holiday/seasonal effects are not stable." if ho['sign_flip'] else "")))
+    for c in ho['caps']:
+        bul.append(("Validation caveat", "PASS capped at DIRECTIONAL: " + c + "."))
     sh = R['media_share']
     bul.append(("Baseline vs media", f"Paid media is credited with {sh:.0%} of baseline-window revenue (90%: {R['media_share_lo']:.0%}-{R['media_share_hi']:.0%}) "
                 f"in a joint all-media-off run. " + ("That is high for a business with organic revenue; treat media effects as an upper bound until validated by a lift test."
@@ -639,6 +679,12 @@ def narrative(R):
         bul.append(("Platform reconciliation", f"Platforms report {tot_pl:.0%} of total revenue as paid-attributed, against {R['media_share']:.0%} credited by the model. "
                     + (f"Model credit differs from platform-reported revenue by more than {PLATFORM_RATIO_HI:.0f}x for " + ", ".join(f"{r.channel} ({r.ratio:.1f}x)" for r in far.itertuples())
                        + ". Last-touch platform revenue usually overstates incrementality, so a model credit far above it points to baseline leaking into media." if len(far) else "Channel-level model credit is within 2x of platform-reported revenue.")))
+    if EXCLUDED:
+        ex = sum(R['ctx']['platform_excl'].values()) / R['ctx']['actual_base_rev']
+        if ex > 0:
+            bul.append(("Excluded channels", f"{', '.join(EXCLUDED)} are not modelled, but platforms attribute {ex:.0%} of revenue to them. "
+                        "That revenue sits in the baseline or is credited to the modelled channels, which can inflate their ROAS. "
+                        "The platform figure above covers modelled channels only."))
     if v == 'FAIL':
         bul.append(("No budget advice", "The forecast check failed, so no scale, cut or reallocation advice is given. "
                     "Improve the model or data and re-run."))
@@ -756,7 +802,8 @@ def build_pdf(R, path):
     df, fit = ctx['df'], R['fit']
     bs = ctx['baseline_spend']
     now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M')
-    rep = Report(path, f"MMM report | {now} | mode {MODE} ({CHAINS}x{DRAWS}) | {"margin " + format(GROSS_MARGIN, ".0%") + " (assumption)" if MARGIN_ON else "no margin applied"} | "
+    mtxt = f"margin {GROSS_MARGIN:.0%} (assumption)" if MARGIN_ON else "no margin applied"
+    rep = Report(path, f"MMM report | {now} | mode {MODE} ({CHAINS}x{DRAWS}) | {mtxt} | "
                        f"{df['date'].min().date()} to {df['date'].max().date()}")
     ok = roi.dropna(subset=['ROAS_median'])
     vcol = {'PASS': GREEN, 'MARGINAL': AMBER, 'FAIL': RED}[ho['verdict']]
@@ -798,12 +845,14 @@ def build_pdf(R, path):
         # for the same channel (e.g. SEA $9.26M vs $7.27M). Both pages now use the same number.
         sales = r['model_inc_rev']
         rows.append([r['channel'], usd(r['spend_12m']), usd(sales), susd(sales * GROSS_MARGIN - r['spend_12m']),
-                     f"{r['ROAS_lo90']:.1f} to {r['ROAS_hi90']:.1f}", 'Fair' if r['identified'] == 'yes' else 'Low', act])
-    tb = pd.DataFrame(rows, columns=['Channel', 'Spend (12m)', 'Ad sales', 'Net profit', 'Sales per $1', 'Confidence', 'Mix test'])
+                     f"{r['ROAS_lo90']:.1f} to {r['ROAS_hi90']:.1f}", 'Fair' if r['identified'] == 'yes' and not r['flags'] else 'Low', r['status'], act])
+    tb = pd.DataFrame(rows, columns=['Channel', 'Spend (12m)', 'Ad sales', 'Net profit', 'Sales per $1', 'Confidence', 'Decision', 'Mix test'])
     if not MARGIN_ON:
-        tb = tb.drop(columns=['Net profit', 'Mix test'])
+        tb = tb.drop(columns=['Net profit', 'Decision', 'Mix test'])
+    if ho['verdict'] == 'FAIL':      # no sales or ROAS claims on a page that says not to use them
+        tb = tb[['Channel', 'Spend (12m)', 'Confidence']]
     table(fig.add_axes([0.06, 0.6, 0.88, 0.3]), tb, fs=7.5, scale=1.8)
-    y = 0.72
+    y = min(0.72, 0.88 - 0.036 * (len(tb) + 1))
     if ho['verdict'] == 'FAIL':
         y = para(fig, y, "DO NOT USE THESE NUMBERS FOR BUDGET DECISIONS. The model failed its forecast check on unseen months. "
                  "The figures below are shown for diagnosis only.", size=11, width=80, color=RED, weight='bold')
@@ -856,7 +905,7 @@ def build_pdf(R, path):
         tb[c] = tb[c].map(lambda v: f"{v:.2f}")
     for c in ['mProfit_median', 'mProfit_lo90', 'mProfit_hi90']:
         tb[c] = tb[c].map(lambda v: f"{v:+.2f}")
-    tb.columns = ['Channel', 'Spend', 'ROAS', 'lo90', 'hi90', 'mROAS', 'mProfit/$', 'p_lo90', 'p_hi90', 'Identified']
+    tb.columns = ['Channel', 'Spend', 'ROAS', 'lo90', 'hi90', 'mROAS', 'mProfit/$', 'mP lo90', 'mP hi90', 'Identified']
     if not MARGIN_ON:
         tb = tb[['Channel', 'Spend', 'ROAS', 'lo90', 'hi90', 'mROAS', 'Identified']]
         tb = tb.loc[:, ~tb.columns.duplicated()]
@@ -871,6 +920,7 @@ def build_pdf(R, path):
     for t in ["ROAS is incremental revenue per $ spent, not profit." + (f" Profit uses an assumed {GROSS_MARGIN:.0%} gross margin." if MARGIN_ON else ""),
               *(["Commission-paid channels are left out of the model, so they have no ROI here."] if EXCLUDED else []),
               "Channels labelled low confidence or Inconclusive have posteriors dominated by the prior; confirm with a holdout or lift test before moving money.",
+              "Total ROAS switches a channel fully off, beyond the spend levels seen in the data; marginal ROAS is better supported, so judge decisions on marginal ROAS.",
               f"All effects are model-inferred from {len(df) / 365.25:.1f} years of data with no experimental calibration."]:
         y = para(fig, y, "- " + t, size=8.2, width=122)
     a1 = fig.add_axes([0.14, 0.075, 0.34, 0.21])
@@ -1016,7 +1066,9 @@ def build_pdf(R, path):
         edge = ' (the edge of the tested range, so the profit-maximising budget may be lower still)' if bst['budget_pct'] <= fo['budget_pct'].min() else ''
         y = para(fig, y, f"Within {fo['budget_pct'].min():.0f}-{fo['budget_pct'].max():.0f}% of current causal budget, profit is highest at {bst['budget_pct']:.0f}% with the optimised mix{edge}. "
                  f"At {GROSS_MARGIN:.0%} margin this depends heavily on the {R['recip']} estimate, so test before acting.", size=8.4)
-        y = para(fig, y, f"Optimiser converged from {opt['ok']} of {opt['n_starts']} starting points. Spend outside observed ranges relies on the fitted curve; "
+        if not opt['optimised']:
+            y = para(fig, y, "No channel's return is identified from the data, so no reallocation is suggested. The 'optimised' line equals proportional scaling.", size=8.8, weight='bold', color=RED)
+        y = para(fig, y, (f"Optimiser converged from {opt['ok']} of {opt['n_starts']} starting points. " if opt['optimised'] else "") + f"Spend outside observed ranges relies on the fitted curve; "
                  "treat shifts at the +/- bound as hypotheses for a pilot, not as targets. "
                  , size=8.2, color=GREY)
         rep.save(fig)
@@ -1054,15 +1106,18 @@ def build_pdf(R, path):
     y = 0.33
     y = para(fig, y, f"Daily MAPE {ho['dmape']:.1%} on {ho['n_days']} days | monthly MAPE {ho['mmape']:.1%} on {len(mt)} complete months | 90% interval coverage {ho['coverage']:.1%}. "
              f"Thresholds: PASS if monthly MAPE <= {HOLD_PASS:.0%} and worst month <= 20%; MARGINAL if <= {HOLD_MARGINAL:.0%} and <= 30%.", size=8.5)
+    y = para(fig, y, f"No-media baseline (same controls, no advertising): daily MAPE {ho['base_dmape']:.1%} vs model {ho['dmape']:.1%}. A forecast no better than this does not show that the media effects are real.", size=8.5)
+    for c in ho['caps']:
+        y = para(fig, y, "PASS capped at DIRECTIONAL: " + c + ".", size=8.5, color=AMBER, weight='bold')
     if ho['sign_flip']:
-        y = para(fig, y, "Monthly errors change sign across the window, so seasonal or holiday effects (estimated from one prior peak season) are not stable.", size=8.5, color=RED)
-    y = para(fig, y, f"Trend coefficient in the holdout fit {ho['trend']['mean']:.2f} (90%: {ho['trend']['hdi_5%']:.2f} to {ho['trend']['hdi_95%']:.2f}); it is extrapolated linearly into the test window.", size=8.2, color=GREY)
+        y = para(fig, y, "Monthly errors change sign across the window, so seasonal or holiday effects (learned from the training window only) are not stable.", size=8.5, color=RED)
+    y = para(fig, y, f"Trend coefficient in the holdout fit {ho['trend']['mean']:.2f} (90%: {ho['trend']['hdi_5%']:.2f} to {ho['trend']['hdi_95%']:.2f}); beyond the training window the trend is held flat (damped and clipped to the fitted range).", size=8.2, color=GREY)
     if ho['low_ess'] or ho['sampler']['divergences'] > 0:
         y = para(fig, y, f"Holdout sampler: {ho['sampler']['divergences']} divergence(s); {ho['low_ess']} key parameter(s) with ESS below 400. Treat holdout metrics as indicative.", size=8.2, color=AMBER)
     rep.save(fig)
 
     # ---- 11. diagnostics ----
-    fig = rep.page('Model Diagnostics', f"{CHAINS} chains x {DRAWS} draws, {TUNE} tune, target_accept 0.95")
+    fig = rep.page('Model Diagnostics', f"{CHAINS} chains x {DRAWS} draws, {TUNE} tune, target_accept 0.95 (holdout fit {HOLDOUT_TARGET_ACCEPT})")
     ss = fit['sampler']
     y = para(fig, 0.90, f"Divergences {ss['divergences']} | mean tree depth {ss['tree_depth']:.1f} | mean leapfrog steps {ss['leapfrog_steps']:.0f}. "
              + ("Tree depth of 6 or more indicates difficult geometry, usually weakly identified K / S / half-life." if ss['tree_depth'] >= 6 else ""), size=8.5)
@@ -1099,8 +1154,8 @@ def build_pdf(R, path):
               "Spend, promotions and seasonality move together, so some normal sales can be credited to ads.",
               "No experiment has calibrated these numbers: every ROI is a model estimate.",
               "Anything not in the data (for example email volume) cannot be controlled for.",
-              f"This report uses ONE holdout split (starting {HOLDOUT_START}), covering only one prior peak "
-              "season. Re-run with --holdout-months set to a few different values and compare verdicts "
+              f"This report uses ONE holdout split (starting {HOLDOUT_START}), so it tests one stretch "
+              "of time. Re-run with --holdout-months set to a few different values and compare verdicts "
               "before trusting this FAIL/PASS label on its own."]:
         y = para(fig, y, "- " + t, size=8, width=124)
     y = heading(fig, y, 'Recommended next steps')
@@ -1139,7 +1194,8 @@ def save_outputs(ctx, fit, hold, R, t_all):
         az.to_netcdf(hold['idata'], os.path.join(OUT, 'mmm_idata_holdout.nc'))
     ho = R['holdout']
     with open(os.path.join(OUT, 'validation.json'), 'w') as f:
-        json.dump(dict(verdict=ho['verdict'], monthly_mape=float(ho['mmape']), worst_month=float(ho['max_abs'])), f)
+        json.dump(dict(verdict=ho['verdict'], monthly_mape=float(ho['mmape']), worst_month=float(ho['max_abs']),
+                       daily_mape=float(ho['dmape']), no_media_daily_mape=float(ho['base_dmape']), caps=ho['caps']), f)
     with open(os.path.join(OUT, 'run_config.json'), 'w') as f:
         json.dump(dict(mode=MODE, chains=CHAINS, draws=DRAWS, tune=TUNE, channels=PAID, causal=CAUSAL, margin=GROSS_MARGIN if MARGIN_ON else None,
                        retrans=RETRANS_CORRECTION, hl_priors=HL_PRIORS, baseline=[BASE_START, BASE_END],
