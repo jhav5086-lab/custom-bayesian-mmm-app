@@ -64,6 +64,9 @@ def mapping_panel(columns):
         discount = pick("Discount (optional)", guess["discount"])
         use_shock = st.checkbox("There was a one-off disruption (e.g. COVID)", value=False)
         shock = str(st.date_input("Disruption start date", value=None)) if use_shock else None
+        if use_shock and shock == "None":
+            shock = None
+            st.caption("Pick the date the disruption began.")
     default_spend = [c["spend"] for c in guess["channels"]]
     spend_cols = st.multiselect(f"Media spend columns (one per channel, up to {MAX_CHANNELS} modelled)", columns, default=default_spend)
     default_comm = [c["spend"] for c in guess["channels"] if c["commission"] and c["spend"] in spend_cols]
@@ -88,21 +91,14 @@ if uploaded_file is not None:
         with st.expander("🧭 Check your columns", expanded=True):
             cfg = mapping_panel(columns)
             try:
-                adapted = adapt(io.BytesIO(data_bytes), cfg)
-                if cfg["shock_start"]:
-                    shock_ts = pd.Timestamp(cfg["shock_start"])
-                    min_ts, max_ts = adapted["date"].min(), adapted["date"].max()
-                    if not (min_ts + pd.Timedelta(days=365) <= shock_ts <= max_ts):
-                        raise ValueError(
-                            f"Disruption date ({cfg['shock_start']}) must be inside your data "
-                            f"({min_ts.date()} to {max_ts.date()}) with at least 365 days before it."
-                        )
+                adapt(io.BytesIO(data_bytes), cfg)
                 data_ok = True
                 st.success("Columns look usable.")
             except Exception as e:
                 st.error(f"Fix this before running: {e}")
     except Exception as e:
         st.error(f"Could not read the file as a CSV: {e}")
+
     if cfg is not None:
         with st.expander("🔎 Platform-attributed revenue: exploratory analysis", expanded=False):
             render_eda(data_bytes, cfg)
