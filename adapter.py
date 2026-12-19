@@ -80,6 +80,13 @@ def adapt(csv, cfg):
         x = num(raw[col])
         check(x.notna().all(), f"{col} has blank or non-numeric values.")
         d[f'ctl:{col}'] = x
+    shock = cfg.get('shock_start')
+    if shock:
+        first, last = d['date'].min(), d['date'].max()
+        when = pd.Timestamp(shock)
+        check(first < when <= last, f"The disruption start date {when.date()} is outside your data ({first.date()} to {last.date()}). "
+                                    "Untick the disruption option, or choose a date inside the data.")
+        check((when - first).days >= 450, "Need at least 450 days of data before the disruption date. Choose a later date or untick the option.")
     return d
 
 
