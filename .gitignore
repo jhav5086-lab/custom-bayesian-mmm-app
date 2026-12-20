@@ -4,6 +4,7 @@
 
 # Data & Outputs
 *.csv
+*.pdf
 mmm_output/
 meridian_output/
 app_output/
