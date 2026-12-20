@@ -419,19 +419,38 @@ def analyze(ctx, fit, hold):
         all_roi[k] = (full_base - off[:, bm].sum(1)) / bs[k]
         all_mroi[k] = (up - full_base) / (0.01 * bs[k])
 
-    # ---- joint media effect; contributions scaled so they add up ----
-    nomedia = np.exp(log_mean(P, Xs, media_full, no_media=True))
-    joint = rev_full - nomedia                                        # (D, n)
+    # ---- three layers that add up: baseline, promotions and holidays, media ----
+    # Promotions and media multiply, so credit is shared fairly: each group gets the average of its effect
+    # without the other group and with it (a two-player Shapley split). The layers then sum exactly to modelled revenue.
+    names = ctx['ctrl_names']
+    pcols = [j for j, n in enumerate(names) if n.startswith(('promo:', 'hol:')) or n == 'post_promo']
+    other = [j for j in range(len(names)) if j not in pcols]
+    retr = retrans_term(P)[:, None]
+    ctrl_other = P['b_ctrl'][:, other] @ Xs[:, other].T
+    ctrl_promo = P['b_ctrl'][:, pcols] @ Xs[:, pcols].T if pcols else 0.0
+    media_sum = media_full.sum(1)
+
+    def level(promo_on, media_on):
+        return np.exp(P['alpha'][:, None] + ctrl_other + (ctrl_promo if promo_on else 0.0) + (media_sum if media_on else 0.0) + retr)
+    r00, r10, r01 = level(False, False), level(True, False), level(False, True)
+    promo_eff = 0.5 * ((r10 - r00) + (rev_full - r01))
+    joint = 0.5 * ((r01 - r00) + (rev_full - r10))                    # media effect (D, n)
     indiv = np.stack([rev_full - off_rev[k] for k in PAID if k in off_rev], axis=1)    # (D, ch, n)
     tot_ind = indiv.sum(1)
     scale = np.where(tot_ind > 1e-9, joint / np.maximum(tot_ind, 1e-9), 0.0)
     contrib = indiv * scale[:, None, :]
     ch_ok = [k for k in PAID if k in off_rev]
+    nomedia = r00
+    promo_daily, promo_base = np.median(promo_eff, 0), promo_eff[:, bm].sum(1)
     contrib_base = {k: contrib[:, j, bm].sum(1) for j, k in enumerate(ch_ok)}
     media_share_draws = joint[:, bm].sum(1) / full_base
     media_share = float(np.median(media_share_draws))
     contrib_daily = {k: np.median(contrib[:, j, :], 0) for j, k in enumerate(ch_ok)}
-    baseline_daily, baseline_base = np.median(nomedia, 0), nomedia[:, bm].sum(1)
+    baseline_daily, baseline_base = np.median(r00, 0), r00[:, bm].sum(1)
+    decomp_rows = [('Baseline (no promotions, no media)', baseline_base), ('Promotions and holidays', promo_base)] + \
+                  [(f'Media: {k}', contrib_base[k]) for k in ch_ok]
+    decomp_df = pd.DataFrame([dict(layer=n, revenue_median=float(np.median(v)), revenue_lo90=pct(v, 5), revenue_hi90=pct(v, 95),
+                                   share_of_revenue=float(np.median(v / full_base))) for n, v in decomp_rows])
     fit_med, fit_lo, fit_hi = np.median(rev_full, 0), np.percentile(rev_full, 5, 0), np.percentile(rev_full, 95, 0)
 
     # ---- ROI table ----
@@ -626,7 +645,7 @@ def analyze(ctx, fit, hold):
         roi_df['status'] = 'Diagnostic only'
     elif not MARGIN_ON:
         roi_df['status'] = 'No margin applied'
-    return dict(promo_df=promo_df, P=P, roi_df=roi_df, scen_df=scen_df, opt=opt, frontier=frontier, holdout=ho, ctx=ctx, fit=fit, hold_fit=hold,
+    return dict(decomp_df=decomp_df, promo_daily=promo_daily, promo_base=promo_base, promo_df=promo_df, P=P, roi_df=roi_df, scen_df=scen_df, opt=opt, frontier=frontier, holdout=ho, ctx=ctx, fit=fit, hold_fit=hold,
                 media_share=media_share, media_share_lo=pct(media_share_draws, 5), media_share_hi=pct(media_share_draws, 95),
                 full_base_med=float(np.median(full_base)), contrib_daily=contrib_daily, contrib_base=contrib_base,
                 fit_med=fit_med, fit_lo=fit_lo, fit_hi=fit_hi, baseline_daily=baseline_daily, baseline_base=baseline_base, n_base_days=n_base_days,
@@ -693,7 +712,7 @@ def narrative(R):
         bul.append(("Validation caveat", "PASS capped at DIRECTIONAL: " + c + "."))
     sh = R['media_share']
     bul.append(("Baseline vs media", f"Paid media is credited with {sh:.0%} of baseline-window revenue (90%: {R['media_share_lo']:.0%}-{R['media_share_hi']:.0%}) "
-                f"in a joint all-media-off run. " + ("That is high for a business with organic revenue; treat media effects as an upper bound until validated by a lift test."
+                f"after sharing credit fairly with promotions. " + ("That is high for a business with organic revenue; treat media effects as an upper bound until validated by a lift test."
                                                        if sh > MEDIA_SHARE_WARN else "That is within a plausible range.")))
     pl = ok[ok['platform_rev'] > 0].copy()
     pl['ratio'] = pl['model_inc_rev'] / pl['platform_rev']
@@ -895,7 +914,7 @@ def build_pdf(R, path):
     n_red = int(ok['status'].str.startswith('Reduce').sum())
     tile(fig, x0, 0.825, w, 0.085, 'Validation', ho['verdict'], f"monthly MAPE {ho['mmape']:.1%}", vcol)
     tile(fig, x0 + (w + g), 0.825, w, 0.085, 'Media share of revenue', f"{R['media_share']:.0%}",
-         f"90%: {R['media_share_lo']:.0%}-{R['media_share_hi']:.0%} (joint)", RED if R['media_share'] > MEDIA_SHARE_WARN else TEAL)
+         f"90%: {R['media_share_lo']:.0%}-{R['media_share_hi']:.0%} (shared with promos)", RED if R['media_share'] > MEDIA_SHARE_WARN else TEAL)
     tile(fig, x0 + 2 * (w + g), 0.825, w, 0.085, 'Break-even ROAS', f"{BREAK_EVEN:.2f}" if MARGIN_ON else 'n/a', f"at {GROSS_MARGIN:.0%} margin (assumed)" if MARGIN_ON else "no margin applied", NAVY)
     tile(fig, x0 + 3 * (w + g), 0.825, w, 0.085, 'Channels: scale / reduce', 'n/a' if ho['verdict'] == 'FAIL' or not MARGIN_ON else f"{n_scale} / {n_red}", 'no advice on FAIL' if ho['verdict'] == 'FAIL' else f"of {len(ok)} modelled", TEAL)
     y = 0.80
@@ -1031,27 +1050,29 @@ def build_pdf(R, path):
     rep.save(fig)
 
     # ---- 6. contributions ----
-    fig = rep.page('Revenue Decomposition', 'Channel contributions scaled to the joint all-media-off effect so they add up')
+    fig = rep.page('Revenue Decomposition', 'Baseline, promotions and holidays, and media channels; the layers add up to modelled revenue')
     ax = fig.add_axes([0.08, 0.60, 0.86, 0.28])
     chs = [k for k in PAID if k in R['contrib_daily']]
-    layers = [R['baseline_daily']] + [R['contrib_daily'][k] for k in chs]
+    layers = [R['baseline_daily'], R['promo_daily']] + [R['contrib_daily'][k] for k in chs]
     stack = np.array([pd.Series(v).rolling(30, min_periods=1).mean().values for v in layers])
-    ax.stackplot(df['date'], stack / 1e3, labels=['Baseline (non-media)'] + chs, colors=['#adb5bd'] + [CH_COL[k] for k in chs], alpha=0.9)
+    ax.stackplot(df['date'], stack / 1e3, labels=['Baseline', 'Promotions and holidays'] + chs,
+                 colors=['#adb5bd', '#e9c46a'] + [CH_COL[k] for k in chs], alpha=0.9)
     ax.plot(df['date'], pd.Series(df['Total_Revenue'].values).rolling(30, min_periods=1).mean() / 1e3, color='black', lw=0.8, ls='--', label='Actual revenue')
-    ax.set_ylabel('$K per day (30-day mean)'); ax.set_title('Revenue decomposition: baseline + media channels')
-    ax.legend(loc='upper left', ncol=4, fontsize=7, frameon=False)
+    ax.set_ylabel('$K per day (30-day mean)'); ax.set_title('Revenue decomposition: baseline + promotions + media channels')
+    ax.legend(loc='upper left', ncol=3, fontsize=6.5, frameon=False)
     ax2 = fig.add_axes([0.08, 0.32, 0.45, 0.2])
     order = sorted(chs, key=lambda k: -np.median(R['contrib_base'][k]))
-    names = ['Baseline'] + order
-    vals = [float(np.median(R['baseline_base'])) / 1e6] + [np.median(R['contrib_base'][k]) / 1e6 for k in order]
-    ax2.bar(names, vals, color=['#adb5bd'] + [CH_COL[k] for k in order])
+    names = ['Baseline', 'Promos'] + order
+    vals = [float(np.median(R['baseline_base'])) / 1e6, float(np.median(R['promo_base'])) / 1e6] + [np.median(R['contrib_base'][k]) / 1e6 for k in order]
+    ax2.bar(names, vals, color=['#adb5bd', '#e9c46a'] + [CH_COL[k] for k in order])
     for xx, v in enumerate(vals):
         ax2.text(xx, v + 0.05, f"${v:.1f}M", ha='center', fontsize=7)
-    ax2.set_ylabel('$M'); ax2.set_title('Baseline-window revenue by source')
+    ax2.set_ylabel('$M'); ax2.set_title('Baseline-window revenue by source'); ax2.tick_params(axis='x', labelsize=7)
     ax3 = fig.add_axes([0.66, 0.32, 0.28, 0.2])
     tot = R['full_base_med']
     media_tot = R['media_share'] * tot
-    ax3.barh(['Non-media baseline', 'Paid media'], [(tot - media_tot) / 1e6, media_tot / 1e6], color=[GREY, TEAL])
+    promo_tot = float(np.median(R['promo_base']))
+    ax3.barh(['Baseline', 'Promotions', 'Paid media'], [(tot - media_tot - promo_tot) / 1e6, promo_tot / 1e6, media_tot / 1e6], color=['#adb5bd', '#e9c46a', TEAL])
     ax3.set_xlabel('$M'); ax3.set_title('Modelled revenue split')
     pf = ok[['channel', 'model_inc_rev', 'platform_rev']].copy()
     pf['ratio'] = pf['model_inc_rev'] / pf['platform_rev'].replace(0, np.nan)
@@ -1193,7 +1214,7 @@ def build_pdf(R, path):
     for t in ["Target log(Total_Revenue). Media: geometric adstock (half-life parameter, 60-day truncation) then Hill saturation (slope bounded to concave-only response); one non-negative coefficient per channel. "
               "Controls: promotions (by day type and, where available, by promo descriptor/intensity), holidays, day of week, two Fourier harmonics, a damped trend, plus any discount, extra drivers and shock flag in the config. Errors AR(1). Weakly informative priors.",
               "ROAS: baseline-window revenue with the channel at observed spend minus with it switched off, divided by spend. Marginal ROAS: effect of +1% spend. "
-              "Revenue-level outputs include the lognormal retransformation exp(0.5 x marginal variance). Media share and decomposition use a joint all-media-off run; per-channel contributions are scaled so they sum to it.",
+              "Revenue-level outputs include the lognormal retransformation exp(0.5 x marginal variance). Revenue is split into baseline, promotions and holidays, and media. Because promotions and media multiply, each group gets the average of its effect with and without the other; per-channel media contributions are scaled to sum to the media layer.",
               "No margin was applied, so no decision labels are given." if not MARGIN_ON else f"Decision labels use the 90% interval of marginal profit per $ at {GROSS_MARGIN:.0%} margin: Scale / Reduce when it is entirely above / below zero; Reduce (low confidence) when the posterior is prior-driven but even the optimistic bound is below zero; "
               "Hold when it spans zero for an identified channel; Inconclusive when it spans zero and the posterior is prior-driven."]:
         y = para(fig, y, t, size=8.4, width=120)
@@ -1236,6 +1257,7 @@ def save_outputs(ctx, fit, hold, R, t_all):
     shown(R['scen_df']).to_csv(os.path.join(OUT, 'scenarios.csv'), index=False)
     shown(R['frontier']).to_csv(os.path.join(OUT, 'budget_frontier.csv'), index=False)
     R['promo_df'].to_csv(os.path.join(OUT, 'promo_effects.csv'), index=False)
+    R['decomp_df'].to_csv(os.path.join(OUT, 'decomposition.csv'), index=False)
     pd.DataFrame({'channel': R['opt']['channels'], 'current_spend': R['opt']['current'], 'optimised_spend': R['opt']['optimal'],
                   'ratio': R['opt']['ratio']}).to_csv(os.path.join(OUT, 'optimiser_allocation.csv'), index=False)
     R['holdout']['monthly'].to_csv(os.path.join(OUT, 'holdout_monthly.csv'))
