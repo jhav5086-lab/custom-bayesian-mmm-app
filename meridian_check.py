@@ -10,7 +10,7 @@ import pandas as pd
 from meridian.data import data_frame_input_data_builder as data_builder
 from meridian.model import model, spec
 from meridian.analysis import analyzer, visualizer
-from adapter import adapt, calendar_controls
+from adapter import adapt, build_controls
 
 p = argparse.ArgumentParser()
 p.add_argument('csv')
@@ -42,23 +42,9 @@ if args.custom:
 
 cfg = json.load(open(args.config))
 d = adapt(args.csv, cfg)
-# Same promotion controls as mmm_pipeline.py (both call adapter.calendar_controls).
-C = calendar_controls(d, groups=cfg.get('holiday_groups'))
-for k in range(1, 7):
-    C[f'dow{k}'] = (d.date.dt.dayofweek == k).astype(float)
-# FIX (#2): Meridian's control set now matches mmm_pipeline.py's build_controls() -
-# two Fourier harmonics plus a damped trend - instead of omitting them. Previously
-# Meridian's spline baseline (knots) had to absorb seasonality/trend that the custom
-# model handled explicitly, which is a real specification difference, not just
-# sampling noise, and made the two ROI numbers not apples-to-apples.
-doy = d.date.dt.dayofyear.values
-for k in (1, 2):
-    C[f'sin{k}'] = np.sin(2 * np.pi * k * doy / 365.25)
-    C[f'cos{k}'] = np.cos(2 * np.pi * k * doy / 365.25)
-t_raw = np.sqrt(np.arange(len(d), dtype=float))        # same damped trend as mmm_pipeline.py's FIX (#5)
-C['trend'] = (t_raw - t_raw.mean()) / (t_raw.std() or 1)
-if cfg.get('shock_start'):
-    C['shock'] = (d.date >= cfg['shock_start']).astype(float)
+# Same baseline as mmm_pipeline.py: both call adapter.build_controls, so promotions, day of week, Fourier seasonality,
+# the trend (and its options), level shifts and the shock flag can no longer drift apart between the two models.
+C = build_controls(d, None, cfg)
 C = C.loc[:, C.std() > 0]
 C.columns = [f"c{i}_{re.sub(r'[^0-9a-zA-Z]+', '_', c)}" for i, c in enumerate(C.columns)]
 
