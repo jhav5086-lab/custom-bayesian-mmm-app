@@ -63,7 +63,7 @@ for _s in ARGS.hl_prior:
     HL_PRIORS[_c.strip().lower()] = dict(med=float(_m), sigma=float(_sd))
 
 _MODES = {
-    'smoke': dict(CHAINS=1, DRAWS=100,  TUNE=100,  H_DRAWS=100, H_TUNE=100),
+    'smoke': dict(CHAINS=2, DRAWS=100,  TUNE=100,  H_DRAWS=100, H_TUNE=100),
     'dev':   dict(CHAINS=2, DRAWS=500,  TUNE=500,  H_DRAWS=300, H_TUNE=300),
     'full':  dict(CHAINS=4, DRAWS=1000, TUNE=1000, H_DRAWS=500, H_TUNE=500),
 }
@@ -584,6 +584,30 @@ def analyze(ctx, fit, hold):
                            d_profit_lo=pct(d_pr, 5), d_profit_hi=pct(d_pr, 95)))
     frontier = pd.DataFrame(fr)
 
+    # ---- promotion and holiday effects (control coefficients, multiplicative on revenue) ----
+    names = ctx['ctrl_names']
+    total_spend = sum(ctx['spend'][k] for k in PAID)
+    promo_rows = []
+    for j, nm in enumerate(names):
+        if not (nm.startswith(('promo:', 'hol:')) or nm == 'post_promo'):
+            continue
+        flag = Xs[:, j] > 0.5
+        days = int((flag & bm).sum())
+        if days == 0:
+            continue
+        b = P['b_ctrl'][:, j]
+        lift = np.exp(b) - 1
+        incr = (rev_full[:, flag & bm] * (1 - np.exp(-b))[:, None]).sum(1)
+        plain = bm & ~(Xs[:, [i for i, n in enumerate(names) if n.startswith(('promo:', 'hol:')) or n == 'post_promo']] > 0.5).any(1)
+        promo_rows.append(dict(
+            effect=nm.split(':', 1)[-1] if ':' in nm else nm,
+            type='holiday' if nm.startswith('hol:') else 'after-promo dip' if nm == 'post_promo' else 'promotion',
+            days_in_window=days, lift_median=float(np.median(lift)), lift_lo90=pct(lift, 5), lift_hi90=pct(lift, 95),
+            incr_revenue=float(np.median(incr)), share_of_revenue=float(np.median(incr) / np.median(full_base)),
+            media_spend_vs_plain_days=float(total_spend[flag & bm].mean() / max(total_spend[plain].mean(), 1e-9)) if plain.any() else np.nan,
+            clear_effect='yes' if (pct(lift, 5) > 0 or pct(lift, 95) < 0) else 'no'))
+    promo_df = pd.DataFrame(promo_rows).sort_values('incr_revenue', key=abs, ascending=False) if promo_rows else pd.DataFrame()
+
     # ---- holdout (true out-of-sample) ----
     ho = holdout_eval(ctx, hold)
     caps = []                    # reasons a PASS cannot be trusted; they cap it at MARGINAL
@@ -602,7 +626,7 @@ def analyze(ctx, fit, hold):
         roi_df['status'] = 'Diagnostic only'
     elif not MARGIN_ON:
         roi_df['status'] = 'No margin applied'
-    return dict(P=P, roi_df=roi_df, scen_df=scen_df, opt=opt, frontier=frontier, holdout=ho, ctx=ctx, fit=fit, hold_fit=hold,
+    return dict(promo_df=promo_df, P=P, roi_df=roi_df, scen_df=scen_df, opt=opt, frontier=frontier, holdout=ho, ctx=ctx, fit=fit, hold_fit=hold,
                 media_share=media_share, media_share_lo=pct(media_share_draws, 5), media_share_hi=pct(media_share_draws, 95),
                 full_base_med=float(np.median(full_base)), contrib_daily=contrib_daily, contrib_base=contrib_base,
                 fit_med=fit_med, fit_lo=fit_lo, fit_hi=fit_hi, baseline_daily=baseline_daily, baseline_base=baseline_base, n_base_days=n_base_days,
@@ -944,6 +968,33 @@ def build_pdf(R, path):
     a1.set_xlabel(f'dashed = break-even {BREAK_EVEN:.2f}' if MARGIN_ON else 'incremental revenue per $'); a2.set_xlabel('dashed = zero profit; grey = prior-driven')
     rep.save(fig)
 
+    # ---- promotion and holiday effects ----
+    pe = R['promo_df']
+    if len(pe):
+        fig = rep.page('Promotion and Holiday Effects', 'Revenue lift on a promotion or holiday day compared with a plain day, holding everything else in the model fixed')
+        top = pe.head(12)
+        tb = pd.DataFrame({'Effect': top['effect'].str.slice(0, 34), 'Type': top['type'].str.replace('after-promo dip', 'post-promo'), 'Days': top['days_in_window'],
+                           'Lift': top['lift_median'].map(lambda v: f"{v:+.0%}"),
+                           '90% range': [f"{a:+.0%} to {b:+.0%}" for a, b in zip(top['lift_lo90'], top['lift_hi90'])],
+                           'Revenue': top['incr_revenue'].map(lambda v: susd(v)),
+                           'Share': top['share_of_revenue'].map(lambda v: f"{v:.1%}"),
+                           'Spend x': top['media_spend_vs_plain_days'].map(lambda v: '' if pd.isna(v) else f"{v:.1f}x"),
+                           'Clear': top['clear_effect']})
+        table(fig.add_axes([0.06, 0.62, 0.88, 0.27]), tb, widths=[0.24, 0.13, 0.06, 0.07, 0.15, 0.09, 0.07, 0.08, 0.07], fs=7, scale=1.5)
+        ax = fig.add_axes([0.30, 0.20, 0.62, 0.32])
+        yy = np.arange(len(top))[::-1]
+        ax.errorbar(top['lift_median'] * 100, yy, xerr=[(top['lift_median'] - top['lift_lo90']) * 100, (top['lift_hi90'] - top['lift_median']) * 100],
+                    fmt='o', color=NAVY, ecolor=TEAL, capsize=3)
+        ax.axvline(0, color=RED, ls='--', lw=1)
+        ax.set_yticks(yy); ax.set_yticklabels(top['effect'].str.slice(0, 30), fontsize=7)
+        ax.set_xlabel('revenue lift vs a plain day, % (median and 90% range)')
+        para(fig, 0.14, "Lift = exp(coefficient) - 1 on revenue. Revenue = what the effect added in the baseline window. "
+             "'Spend vs plain' = average media spend on those days relative to plain days; a value well above 1 means media and promotions "
+             "run together, so the model has trouble separating them. Effects whose range includes zero are not clearly different from a plain day.", size=7.8, color=GREY)
+        if ho['verdict'] == 'FAIL':
+            para(fig, 0.09, "The forecast check failed, so treat these effects as diagnostic.", size=8.2, color=RED, weight='bold')
+        rep.save(fig)
+
     # ---- 4. response curves ----
     fig = rep.page('Response Curves', 'Steady-state revenue uplift (%) vs daily spend; median and 90% band; dashed = average daily spend in baseline window')
     for i, k in enumerate(PAID):
@@ -1184,6 +1235,7 @@ def save_outputs(ctx, fit, hold, R, t_all):
     shown(R['roi_df']).to_csv(os.path.join(OUT, 'roi_posterior.csv'), index=False)
     shown(R['scen_df']).to_csv(os.path.join(OUT, 'scenarios.csv'), index=False)
     shown(R['frontier']).to_csv(os.path.join(OUT, 'budget_frontier.csv'), index=False)
+    R['promo_df'].to_csv(os.path.join(OUT, 'promo_effects.csv'), index=False)
     pd.DataFrame({'channel': R['opt']['channels'], 'current_spend': R['opt']['current'], 'optimised_spend': R['opt']['optimal'],
                   'ratio': R['opt']['ratio']}).to_csv(os.path.join(OUT, 'optimiser_allocation.csv'), index=False)
     R['holdout']['monthly'].to_csv(os.path.join(OUT, 'holdout_monthly.csv'))
