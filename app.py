@@ -131,7 +131,8 @@ def run_model(data_bytes, cfg, margin, mode):
         with open(os.path.join(out_dir, "validation.json")) as f:
             val = json.load(f)
         return {"margin": margin, "mode": mode, "val": val, "roi": pd.read_csv(os.path.join(out_dir, "roi_posterior.csv")),
-                "scen": pd.read_csv(os.path.join(out_dir, "scenarios.csv")), "pdf": pdf}
+                "scen": pd.read_csv(os.path.join(out_dir, "scenarios.csv")), "pdf": pdf,
+                "promo": pd.read_csv(os.path.join(out_dir, "promo_effects.csv")) if os.path.getsize(os.path.join(out_dir, "promo_effects.csv")) > 5 else pd.DataFrame()}
 
 
 if run_button:
@@ -193,6 +194,22 @@ elif result:
             display_scen = scen_df[["scenario", "d_profit_median", "P_profit_gt_0", "note"]].copy()
             display_scen.columns = ["Scenario", "Δ Profit", "P(Profit>0)", "Note"]
             st.dataframe(display_scen.round(2), use_container_width=True, hide_index=True)
+
+    promo = result.get("promo")
+    if promo is not None and len(promo):
+        st.subheader("Promotion and holiday effects")
+        st.caption("Revenue lift on those days compared with a plain day. A range that includes 0% is not a clear effect. "
+                   "'Spend vs plain' well above 1 means media and promotions run together.")
+        show = promo.assign(
+            Lift=promo["lift_median"].map("{:+.0%}".format),
+            Range=[f"{a:+.0%} to {b:+.0%}" for a, b in zip(promo["lift_lo90"], promo["lift_hi90"])],
+            Revenue=promo["incr_revenue"].round(0).astype(int),
+            Share=promo["share_of_revenue"].map("{:.1%}".format),
+            Spend_vs_plain=promo["media_spend_vs_plain_days"].round(1))
+        st.dataframe(show[["effect", "type", "days_in_window", "Lift", "Range", "Revenue", "Share", "Spend_vs_plain", "clear_effect"]]
+                     .head(15).rename(columns={"effect": "Effect", "type": "Type", "days_in_window": "Days",
+                                               "Spend_vs_plain": "Spend vs plain", "clear_effect": "Clear"}),
+                     use_container_width=True, hide_index=True)
 
     st.header("Downloads")
     col_dl1, col_dl2 = st.columns(2)
