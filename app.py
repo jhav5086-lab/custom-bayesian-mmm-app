@@ -42,6 +42,23 @@ with st.sidebar:
                                "the outcome, not the other way round. Only choose 'Model normally' if you've checked "
                                "this channel's spend doesn't track its own revenue.")
 
+    st.header("4. Advanced (optional)")
+    with st.expander("Baseline and validation", expanded=False):
+        st.caption("The defaults are a sensible starting point. Change them to test how stable your results are.")
+        holdout_months = st.slider("Holdout length (months)", 3, 12, 5, 1,
+                                   help="The most recent months are held back to test the forecast. Try a few values: "
+                                        "a verdict that changes with the split should not be trusted on its own.")
+        trend_label = st.selectbox("Trend", ["Damped (default)", "Piecewise (slope can change)"],
+                                   help="Damped suits a steady business. Piecewise lets the slope bend at a few points, "
+                                        "which helps when growth changed during the period. Either way the trend is held flat in the holdout.")
+        harmonics = st.slider("Seasonality harmonics", 1, 4, 2, 1,
+                              help="More harmonics fit a sharper yearly shape but need more years of history.")
+        shrink = st.checkbox("Shrink seasonality (recommended with under 3 years of data)", value=False,
+                             help="Uses a tighter prior on the seasonal terms so they cannot soak up promotion or media effects.")
+        shifts_text = st.text_input("Level-shift dates (optional)", "",
+                                    help="Dates of one-off changes that moved sales, such as a bidding switch, a tracking change or a site "
+                                         "relaunch. YYYY-MM-DD, separated by commas.")
+
     st.divider()
     run_button = st.button("🚀 Run MMM Engine", type="primary", use_container_width=True)
 
@@ -71,6 +88,11 @@ def mapping_panel(columns):
     spend_cols = st.multiselect(f"Media spend columns (one per channel, up to {MAX_CHANNELS} modelled)", columns, default=default_spend)
     default_comm = [c["spend"] for c in guess["channels"] if c["commission"] and c["spend"] in spend_cols]
     comm_cols = st.multiselect("Commission-paid among them (spend follows their own sales)", spend_cols, default=default_comm)
+    taken = {date, revenue, promo, descriptor, holiday, discount, *spend_cols} - {NONE}
+    controls = st.multiselect("Extra control columns (optional, numeric)", [c for c in columns if c not in taken],
+                              help="Other daily drivers you know about, such as competitor spend, price or stock. "
+                                   "They are standardised and added to the baseline. Do not use revenue-type columns "
+                                   "(including organic channel revenue): they are part of what the model explains.")
     channels = []
     for col in spend_cols:
         ch = make_channel(col, columns)
@@ -80,7 +102,16 @@ def mapping_panel(columns):
     return {"date": None if date == NONE else date, "revenue": None if revenue == NONE else revenue,
             "promo": None if promo == NONE else promo, "descriptor": None if descriptor == NONE else descriptor,
             "holiday": None if holiday == NONE else holiday, "discount": None if discount == NONE else discount,
-            "channels": channels, "controls": [], "shock_start": shock, "dayfirst": dayfirst}
+            "channels": channels, "controls": controls, "shock_start": shock, "dayfirst": dayfirst}
+
+
+def advanced_settings():
+    """Baseline options from the sidebar. Left at their defaults they reproduce the original model exactly."""
+    out = {"trend_mode": "piecewise" if trend_label.startswith("Piecewise") else "sqrt",
+           "seasonality_harmonics": harmonics,
+           "season_prior_sd": 0.3 if shrink else 1.0}
+    out["level_shifts"] = [x.strip() for x in shifts_text.split(",") if x.strip()]
+    return out
 
 
 cfg, data_ok = None, False
@@ -90,6 +121,7 @@ if uploaded_file is not None:
         columns = list(pd.read_csv(io.BytesIO(data_bytes), nrows=5).columns)
         with st.expander("🧭 Check your columns", expanded=True):
             cfg = mapping_panel(columns)
+            cfg.update(advanced_settings())
             try:
                 adapt(io.BytesIO(data_bytes), cfg)
                 data_ok = True
@@ -105,7 +137,7 @@ if uploaded_file is not None:
 
 
 # --- Run the engine ---
-def run_model(data_bytes, cfg, margin, mode):
+def run_model(data_bytes, cfg, margin, mode, holdout_months=5):
     # A private temporary folder per run, so users never share files
     with tempfile.TemporaryDirectory() as work:
         input_path = os.path.join(work, "data.csv")
@@ -117,7 +149,7 @@ def run_model(data_bytes, cfg, margin, mode):
             json.dump(cfg, f)
 
         cmd = [sys.executable, "mmm_pipeline.py", "--csv", input_path, "--config", config_path,
-               "--mode", mode, "--out", out_dir]
+               "--mode", mode, "--out", out_dir, "--holdout-months", str(holdout_months)]
         if margin is not None:
             cmd += ["--margin", str(margin)]
         process = subprocess.run(cmd, capture_output=True, text=True)
@@ -144,7 +176,7 @@ if run_button:
     else:
         st.info(f"⏳ Running in `{mode}` mode. This may take 5–15 minutes. Do not close this tab.")
         with st.spinner("Fitting Bayesian model (MCMC sampling)..."):
-            st.session_state["result"] = run_model(data_bytes, cfg, margin, mode)
+            st.session_state["result"] = run_model(data_bytes, cfg, margin, mode, holdout_months)
 
 # Results are kept in the session, so clicking a download button does not erase them
 result = st.session_state.get("result")
