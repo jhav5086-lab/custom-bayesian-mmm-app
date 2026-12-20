@@ -43,7 +43,7 @@ If you apply a gross margin and the forecast check doesn't fail, it adds profit 
 - Needs a date column, a total revenue column and 2 to 6 modelled media channels.
 - ROI figures are model estimates that have not been calibrated with geo-lift tests.
 - Branded and non-branded search are not separated unless they are separate spend columns.
-- The app does not yet let you add extra controls such as competitor activity.
+- Extra controls (competitor spend, price, stock) can be added as numeric columns, but organic-channel revenue and other outcome-type columns must not be used as controls, because they are part of what the model explains.
 - Two or more years is the minimum. With one prior peak season (for example one Black Friday) in the training data, holiday effects are not learned reliably, and the holdout test will often fail.
 - Total ROAS assumes a channel is switched off completely, which goes beyond the spend seen in the data. Marginal ROAS is better supported, so decisions use it.
 - A channel whose spend is a commission on its own sales (affiliate) can be modelled by choice, but its ROI is then labelled non-causal and it is never scaled.
@@ -62,6 +62,7 @@ These checks reduce the risk of misleading ROI figures. They do not remove it.
 5. **Diminishing returns by default:** the Hill slope is limited by `--hill-max` (default 1, concave only).
 6. **Commission-type channels:** if you choose to model one, it is flagged as non-causal and cannot be scaled or given more budget.
 7. **No fake optimisation:** if no channel's return is identified, the optimiser makes no move.
+8. **Spend-regime check:** if average media spend in the holdout window is more than 1.5x (or less than 1/1.5 of) its training level, the report says so, because the forecast check is then partly testing extrapolation of the response curves, not just the baseline.
 
 ---
 
@@ -91,6 +92,7 @@ Upload a CSV with one row per day.
 | Promotion description | No | `Descriptor` (combined with the promotion type into one control, so descriptions that repeat fewer than 8 days fall back to the type) |
 | Holiday | No | `holiday` |
 | Discount | No | `discount` |
+| Extra controls (numeric, one column each) | No | `competitor_spend`, `price_index` |
 
 ---
 
@@ -112,7 +114,7 @@ graph TD
 | File | Purpose |
 |---|---|
 | `app.py` | Streamlit interface |
-| `adapter.py` | Column mapping and data checks |
+| `adapter.py` | Column mapping, data checks and the baseline controls (shared by the pipeline and `meridian_check.py`) |
 | `eda.py` | Platform attribution analysis |
 | `mmm_pipeline.py` | Model, validation and PDF report |
 | `meridian_check.py` | Optional cross-check against Google Meridian |
@@ -148,7 +150,13 @@ Check `config.json` before running. Add `--margin 0.50` (your real margin) for t
 | Sampling mode | App or `--mode` | `dev` for drafts, `full` for reports |
 | Commission channels | App or `config.json` | Excluded by default |
 | COVID or other shock date | App checkbox, or `shock_start` in `config.json` | Set it if your data includes a disruption such as March 2020 |
-| Holdout length | `--holdout-months` | Try several values to test stability |
+| Holdout length | App slider (Advanced) or `--holdout-months` | Try several values to test stability |
+| Trend | `trend_mode` in `config.json`, or App (Advanced) | `sqrt` (default, damped) or `piecewise`; the trend is held flat in the holdout either way |
+| Trend knots | `trend_knots` | 1 to 6 interior knots for `piecewise` (default 3) |
+| Seasonality | `seasonality_harmonics` | 1 to 4 Fourier harmonics (default 2) |
+| Seasonal prior | `season_prior_sd` | 0.05 to 1; lower shrinks the seasonal terms (default 1 = original prior) |
+| Level shifts | `level_shifts` | List of `YYYY-MM-DD` dates of one-off changes (bidding switch, tracking change, relaunch) |
+| Extra controls | `controls` in `config.json`, or App | Numeric columns added to the baseline, standardised on the fitting days |
 | Hill slope limit | `--hill-max` | 1 = concave only (default). 2 allows S-shaped curves |
 
 ---
