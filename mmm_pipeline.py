@@ -92,7 +92,7 @@ for _c, _v in HL_PRIORS.items():
 CHAIN_METHOD = 'parallel' if jax.local_device_count() >= CHAINS else 'vectorized'
 
 # ============================ 1. CONFIG ============================
-from adapter import adapt, calendar_controls
+from adapter import adapt, build_controls as shared_controls
 CFG = json.load(open(ARGS.config))
 DATA = adapt(ARGS.csv, CFG)
 PAID = [c['name'] for c in CFG['channels'] if not c.get('commission')]
@@ -120,6 +120,7 @@ RIDGE_CORR = 0.5             # |corr(b_media, hl)| above this -> amplitude/half-
 MEDIA_SHARE_WARN = 0.60
 PLATFORM_RATIO_HI = 2.0      # model credit vs platform-reported revenue: flag if above this or below 1/this
 HOLD_PASS, HOLD_MARGINAL = 0.10, 0.15
+SPEND_SHIFT_WARN = 1.5       # holdout spend vs training spend: flag if above this or below 1/this
 MIN_SKILL = 0.02             # to earn a PASS the model must cut daily error by 2%+ vs a no-media baseline
 
 DQ_NOTES = []
@@ -159,28 +160,9 @@ def load_data():
 
 
 def build_controls(df, fit_mask):
-    """Control matrix. Feature choice and trend scaling use the fitting days only."""
-    C = calendar_controls(df, fit_mask, CFG.get('holiday_groups'))
-    for k in range(1, 7):
-        C[f'dow{k}'] = (df['date'].dt.dayofweek == k).astype(float)
-    doy = df['date'].dt.dayofyear.values
-    for k in (1, 2):
-        C[f'sin{k}'] = np.sin(2 * np.pi * k * doy / 365.25)
-        C[f'cos{k}'] = np.cos(2 * np.pi * k * doy / 365.25)
-    # FIX (#5): the old trend was raw linear time, standardized on the fit window but then
-    # extrapolated straight-line into the holdout/forecast period - that's what let it drift
-    # negative (absorbing seasonality/adstock/promo mix) and then blow up monthly holdout
-    # error when projected forward. Two changes:
-    #   1. sqrt(t) instead of t: a damped trend that decelerates rather than growing (or
-    #      shrinking) without bound.
-    #   2. clip to the min/max actually observed in the FIT window: the trend covariate can
-    #      never be extrapolated past what the model was actually fit on.
-    t_raw = np.sqrt(np.arange(len(df), dtype=float))
-    fit_lo, fit_hi = t_raw[fit_mask].min(), t_raw[fit_mask].max()
-    t = np.clip(t_raw, fit_lo, fit_hi)
-    C['trend'] = (t - t[fit_mask].mean()) / (t[fit_mask].std() or 1)
-    if df.loc[fit_mask, 'shock'].std() > 0:
-        C['shock'] = df['shock']
+    """Control matrix and names. The definition lives in adapter.build_controls (shared with meridian_check.py);
+    the trend, seasonality and level-shift options come from the config, and the defaults match the original model."""
+    C = shared_controls(df, fit_mask, CFG)
     return C.values.astype(float), list(C.columns)
 
 
@@ -221,7 +203,18 @@ def safe_K_prior(s):
     return np.log(np.median(pos) + 1e-3) if len(pos) else np.log(1.0)
 
 
-def build_and_fit(spend_dict, Xs, yv, K_prior, train_idx, draws, tune, target_accept=0.95):
+def ctrl_prior_sd(names, n):
+    """Prior sd per control. 1.0 everywhere (the original, weakly informative prior) unless the config sets season_prior_sd,
+    which tightens only the Fourier seasonality terms. With about two years of data they are learned from two cycles,
+    so shrinking them keeps them from soaking up promotion, holiday and media effects."""
+    sd = np.ones(n)
+    s = float(CFG.get('season_prior_sd', 1.0))
+    if names is not None and s != 1.0:
+        sd[[j for j, nm in enumerate(names) if re.fullmatch(r'(sin|cos)\d+', nm)]] = s
+    return sd
+
+
+def build_and_fit(spend_dict, Xs, yv, K_prior, train_idx, draws, tune, target_accept=0.95, ctrl_names=None):
     X_tr, y_tr = Xs[train_idx], yv[train_idx]
     lags = {k: make_lagmat(spend_dict[k][train_idx]) for k in PAID}
     powers = np.arange(ADSTOCK_LAGS, dtype=float)
@@ -233,7 +226,7 @@ def build_and_fit(spend_dict, Xs, yv, K_prior, train_idx, draws, tune, target_ac
             log(f"  [HL_PRIORS] {k}: hl ~ LogNormal(mu={hl_mu[i]:.3f}, sigma={hl_sd[i]:.3f}) -> median {np.exp(hl_mu[i]):.2f}d")
     with pm.Model() as m:
         alpha = pm.Normal('alpha', mu=float(y_tr.mean()), sigma=1.0)
-        b_ctrl = pm.Normal('b_ctrl', mu=0.0, sigma=1.0, shape=X_tr.shape[1])
+        b_ctrl = pm.Normal('b_ctrl', mu=0.0, sigma=ctrl_prior_sd(ctrl_names, X_tr.shape[1]), shape=X_tr.shape[1])
         mu_ctrl = pt.dot(X_tr, b_ctrl)
         b_media = pm.HalfNormal('b_media', sigma=0.5, shape=n_ch)
         hl = pm.LogNormal('hl', mu=hl_mu, sigma=hl_sd, shape=n_ch)
@@ -335,7 +328,7 @@ def fit_main(ctx):
     log("K prior (median active spend): " + str({k: round(float(np.exp(kp))) for k, kp in zip(PAID, K_prior)}))
     log(f"[main] fitting {len(PAID)} channels {PAID} | {CHAINS} chains x {DRAWS} draws")
     t0 = time.time()
-    idata = build_and_fit(ctx['spend'], ctx['Xs_full'], ctx['y'], K_prior, train_idx, DRAWS, TUNE)
+    idata = build_and_fit(ctx['spend'], ctx['Xs_full'], ctx['y'], K_prior, train_idx, DRAWS, TUNE, ctrl_names=ctx['ctrl_names'])
     log(f"[main] done in {time.time() - t0:.0f}s")
     summary = az.summary(idata, var_names=['alpha', 'b_media', 'hl', 'K', 'S', 'phi', 'sigma'], hdi_prob=0.90, round_to=3)
 
@@ -363,7 +356,7 @@ def fit_holdout(ctx):
     Xs_tr, names_tr = build_controls(df, train_mask)
     t0 = time.time()
     idata = build_and_fit(ctx['spend'], Xs_tr, ctx['y'], K_prior, train_idx, HOLDOUT_DRAWS, HOLDOUT_TUNE,
-                          target_accept=HOLDOUT_TARGET_ACCEPT)
+                          target_accept=HOLDOUT_TARGET_ACCEPT, ctrl_names=names_tr)
     log(f"[holdout] done in {time.time() - t0:.0f}s")
     bc = az.summary(idata, var_names=['b_ctrl'], hdi_prob=0.90, round_to=3)
     bc.index = names_tr
@@ -692,11 +685,18 @@ def holdout_eval(ctx, hold):
     base_pred = np.exp(Xb @ coef)
     base_dmape = float(np.mean(np.abs(base_pred[ev] - act[ev]) / act[ev]))
     skill = 1.0 - dmape / base_dmape if base_dmape > 0 else 0.0
+    # Did spend move into a range the model never saw in training? Media effects are then extrapolated, not tested.
+    tot_spend = sum(ctx['spend'][k] for k in PAID)
+    spend_ratio = float(tot_spend[ev].mean() / max(tot_spend[tr].mean(), 1e-9))
+    if spend_ratio > SPEND_SHIFT_WARN or spend_ratio < 1 / SPEND_SHIFT_WARN:
+        DQ_NOTES.append(f"Average daily media spend in the holdout window is {spend_ratio:.1f}x its level in the training window. "
+                        "The forecast check then leans on media effects extrapolated beyond the spend the model was fitted on, "
+                        "so a FAIL can reflect that shift as much as the baseline.")
     verdict = 'PASS' if (mmape <= HOLD_PASS and mx <= 20) else ('MARGINAL' if (mmape <= HOLD_MARGINAL and mx <= 30) else 'FAIL')
     pred_df = pd.DataFrame({'date': df['date'].values[ev], 'actual': act[ev], 'pred_median': pm_[ev],
                             'pred_lo90': plo[ev], 'pred_hi90': phi_[ev]})
     return dict(verdict=verdict, base_dmape=base_dmape, skill=skill, caps=[], dmape=dmape, mmape=mmape, coverage=cov, max_abs=mx, sign_flip=flip, monthly=mt,
-                n_days=int(ev.sum()), pred_df=pred_df, trend=hold['trend_coef'], sampler=hold['sampler'], low_ess=hold['low_ess'])
+                n_days=int(ev.sum()), spend_ratio=spend_ratio, pred_df=pred_df, trend=hold['trend_coef'], sampler=hold['sampler'], low_ess=hold['low_ess'])
 
 
 # ============================ 7. NARRATIVE ============================
@@ -710,6 +710,9 @@ def narrative(R):
                 + (" Monthly errors change sign across the window, so holiday/seasonal effects are not stable." if ho['sign_flip'] else "")))
     for c in ho['caps']:
         bul.append(("Validation caveat", "PASS capped at DIRECTIONAL: " + c + "."))
+    if ho['spend_ratio'] > SPEND_SHIFT_WARN or ho['spend_ratio'] < 1 / SPEND_SHIFT_WARN:
+        bul.append(("Spend regime", f"Media spend in the holdout window averages {ho['spend_ratio']:.1f}x its training level, so this check partly tests "
+                    "extrapolation of the response curves. Re-run with a different --holdout-months before reading the verdict as a baseline failure."))
     sh = R['media_share']
     bul.append(("Baseline vs media", f"Paid media is credited with {sh:.0%} of baseline-window revenue (90%: {R['media_share_lo']:.0%}-{R['media_share_hi']:.0%}) "
                 f"after sharing credit fairly with promotions. " + ("That is high for a business with organic revenue; treat media effects as an upper bound until validated by a lift test."
@@ -838,6 +841,14 @@ def table(ax, df, widths=None, fs=7.2, scale=1.55, status_col=None):
         if status_col is not None and r > 0 and df.columns[c] == status_col:
             cell.set_text_props(color=status_color(df.iloc[r - 1][status_col]), fontweight='bold')
     return t
+
+
+def baseline_text():
+    h = int(CFG.get('seasonality_harmonics', 2))
+    trend = (f"a piecewise-linear trend with {int(CFG.get('trend_knots', 3))} interior knots" if CFG.get('trend_mode') == 'piecewise'
+             else "a damped trend")
+    sd = float(CFG.get('season_prior_sd', 1.0))
+    return f"{h} Fourier harmonic{'s' if h > 1 else ''}" + (f" (prior sd {sd:g})" if sd != 1.0 else "") + f", {trend} (held flat beyond the fitted range)"
 
 
 def build_pdf(R, path):
@@ -1200,7 +1211,7 @@ def build_pdf(R, path):
     para(fig, 0.318, (f"{len(bad)} parameter(s) with R-hat > 1.01 or ESS < 400: " + ", ".join(bad.index[:8])) if len(bad)
              else "All parameters, including controls: R-hat <= 1.01 and ESS >= 400.", size=8.3, color=RED if len(bad) else GREEN, width=115)
     cs = fit['ctrl_summary'].round(3).reset_index().rename(columns={'index': 'control'})
-    cs = cs[cs['control'].str.startswith('ctl:') | cs['control'].isin(['trend', 'shock', 'discount'])].head(8)[['control', 'mean', 'sd', 'hdi_5%', 'hdi_95%', 'r_hat']]
+    cs = cs[cs['control'].str.startswith(('ctl:', 'trend', 'shift:')) | cs['control'].isin(['shock', 'discount'])].head(8)[['control', 'mean', 'sd', 'hdi_5%', 'hdi_95%', 'r_hat']]
     ax = fig.add_axes([0.06, 0.07, 0.88, 0.2])
     table(ax, cs, fs=7.2, scale=1.35)
     if MODE != 'full':
@@ -1212,7 +1223,7 @@ def build_pdf(R, path):
     y = 0.91
     y = heading(fig, y, 'Method')
     for t in ["Target log(Total_Revenue). Media: geometric adstock (half-life parameter, 60-day truncation) then Hill saturation (slope bounded to concave-only response); one non-negative coefficient per channel. "
-              "Controls: promotions (by day type and, where available, by promo descriptor/intensity), holidays, day of week, two Fourier harmonics, a damped trend, plus any discount, extra drivers and shock flag in the config. Errors AR(1). Weakly informative priors.",
+              "Controls: promotions (by day type and, where available, by promo descriptor/intensity), holidays, day of week, " + baseline_text() + ", plus any discount, extra drivers, level shifts and shock flag in the config. Errors AR(1). Weakly informative priors.",
               "ROAS: baseline-window revenue with the channel at observed spend minus with it switched off, divided by spend. Marginal ROAS: effect of +1% spend. "
               "Revenue-level outputs include the lognormal retransformation exp(0.5 x marginal variance). Revenue is split into baseline, promotions and holidays, and media. Because promotions and media multiply, each group gets the average of its effect with and without the other; per-channel media contributions are scaled to sum to the media layer.",
               "No margin was applied, so no decision labels are given." if not MARGIN_ON else f"Decision labels use the 90% interval of marginal profit per $ at {GROSS_MARGIN:.0%} margin: Scale / Reduce when it is entirely above / below zero; Reduce (low confidence) when the posterior is prior-driven but even the optimistic bound is below zero; "
@@ -1274,6 +1285,7 @@ def save_outputs(ctx, fit, hold, R, t_all):
         json.dump(dict(mode=MODE, chains=CHAINS, draws=DRAWS, tune=TUNE, channels=PAID, causal=CAUSAL, margin=GROSS_MARGIN if MARGIN_ON else None,
                        retrans=RETRANS_CORRECTION, hl_priors=HL_PRIORS, baseline=[BASE_START, BASE_END],
                        holdout_start=HOLDOUT_START, holdout_verdict=R['holdout']['verdict'], seed=SEED,
+                       baseline_options={k: CFG.get(k) for k in ('trend_mode', 'trend_knots', 'seasonality_harmonics', 'season_prior_sd', 'level_shifts', 'controls')},
                        runtime_sec=round(time.time() - t_all)), f, indent=2)
 
 
