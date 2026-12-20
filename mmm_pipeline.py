@@ -1055,7 +1055,7 @@ def build_pdf(R, path):
     chs = [k for k in PAID if k in R['contrib_daily']]
     layers = [R['baseline_daily'], R['promo_daily']] + [R['contrib_daily'][k] for k in chs]
     stack = np.array([pd.Series(v).rolling(30, min_periods=1).mean().values for v in layers])
-    ax.stackplot(df['date'], stack / 1e3, labels=['Baseline', 'Promotions and holidays'] + chs,
+    ax.stackplot(df['date'], stack / 1e3, labels=['Baseline', 'Promos'] + chs,
                  colors=['#adb5bd', '#e9c46a'] + [CH_COL[k] for k in chs], alpha=0.9)
     ax.plot(df['date'], pd.Series(df['Total_Revenue'].values).rolling(30, min_periods=1).mean() / 1e3, color='black', lw=0.8, ls='--', label='Actual revenue')
     ax.set_ylabel('$K per day (30-day mean)'); ax.set_title('Revenue decomposition: baseline + promotions + media channels')
