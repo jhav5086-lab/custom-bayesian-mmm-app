@@ -8,6 +8,11 @@ HOLIDAY_GROUPS = {'peak': ['black friday', 'cyber monday', 'thanksgiving'],
                   'gift': ['christmas eve', 'valentine', "mother's"]}
 MIN_PROMO_DAYS = 8
 MAX_CHANNELS = 6
+# Baseline options (all optional in the config; the defaults reproduce the original model exactly)
+TREND_MODES = ('sqrt', 'piecewise')
+DEFAULT_HARMONICS, MAX_HARMONICS = 2, 4
+DEFAULT_TREND_KNOTS, MAX_TREND_KNOTS = 3, 6
+MIN_SHIFT_MARGIN_DAYS = 30
 
 
 def num(s):
@@ -87,7 +92,78 @@ def adapt(csv, cfg):
         check(first < when <= last, f"The disruption start date {when.date()} is outside your data ({first.date()} to {last.date()}). "
                                     "Untick the disruption option, or choose a date inside the data.")
         check((when - first).days >= 450, "Need at least 450 days of data before the disruption date. Choose a later date or untick the option.")
+    check(cfg.get('trend_mode', 'sqrt') in TREND_MODES, f"trend_mode must be one of {TREND_MODES}.")
+    h = cfg.get('seasonality_harmonics', DEFAULT_HARMONICS)
+    check(isinstance(h, (int, np.integer)) and 1 <= h <= MAX_HARMONICS, f"seasonality_harmonics must be a whole number from 1 to {MAX_HARMONICS}.")
+    k = cfg.get('trend_knots', DEFAULT_TREND_KNOTS)
+    check(isinstance(k, (int, np.integer)) and 1 <= k <= MAX_TREND_KNOTS, f"trend_knots must be a whole number from 1 to {MAX_TREND_KNOTS}.")
+    sd = cfg.get('season_prior_sd', 1.0)
+    check(isinstance(sd, (int, float)) and 0.05 <= sd <= 1.0, "season_prior_sd must be between 0.05 and 1 (1 = the default, weakly informative prior).")
+    for when in level_shift_dates(cfg):
+        check(d['date'].min() + pd.Timedelta(days=MIN_SHIFT_MARGIN_DAYS) <= when <= d['date'].max(),
+              f"The level-shift date {when.date()} must be inside your data ({d['date'].min().date()} to {d['date'].max().date()}), "
+              f"at least {MIN_SHIFT_MARGIN_DAYS} days after it starts.")
     return d
+
+
+def level_shift_dates(cfg):
+    """Dates of one-off structural changes (a bidding switch, a tracking change, a site relaunch), as sorted unique Timestamps."""
+    out = []
+    for x in cfg.get('level_shifts') or []:
+        try:
+            out.append(pd.Timestamp(str(x).strip()))
+        except (ValueError, TypeError):
+            raise ValueError(f"Could not read the level-shift date '{x}'. Use YYYY-MM-DD.") from None
+    return sorted(set(out))
+
+
+def build_controls(df, fit_mask=None, cfg=None):
+    """Baseline control matrix (a DataFrame), shared by the pipeline and the Meridian cross-check.
+
+    Promotions, holidays and extra drivers come from calendar_controls; this adds day of week, Fourier seasonality,
+    a trend and optional level shifts. Feature choice and every scaling use the fitting days only (fit_mask), so the
+    holdout never leaks into training. With an empty cfg the result is the original model's baseline
+    (two Fourier harmonics and a damped sqrt(t) trend).
+    """
+    cfg = cfg or {}
+    fit = np.ones(len(df), bool) if fit_mask is None else np.asarray(fit_mask, bool)
+    C = calendar_controls(df, fit, cfg.get('holiday_groups'))
+    for k in range(1, 7):
+        C[f'dow{k}'] = (df['date'].dt.dayofweek == k).astype(float)
+    doy = df['date'].dt.dayofyear.values
+    for k in range(1, int(cfg.get('seasonality_harmonics', DEFAULT_HARMONICS)) + 1):
+        C[f'sin{k}'] = np.sin(2 * np.pi * k * doy / 365.25)
+        C[f'cos{k}'] = np.cos(2 * np.pi * k * doy / 365.25)
+
+    # Trend. Whatever the shape, the time index is clipped to the range seen in the FIT window, so the trend is held
+    # flat beyond it and can never be extrapolated into the holdout or a forecast.
+    mode = cfg.get('trend_mode', 'sqrt')
+    n = len(df)
+    if mode == 'piecewise':
+        t_raw = np.arange(n, dtype=float)
+    else:       # 'sqrt': a damped trend that decelerates instead of growing or shrinking without bound
+        t_raw = np.sqrt(np.arange(n, dtype=float))
+    t = np.clip(t_raw, t_raw[fit].min(), t_raw[fit].max())
+    C['trend'] = (t - t[fit].mean()) / (t[fit].std() or 1)
+    if mode == 'piecewise':
+        # Hinge terms let the slope change at a few interior knots placed at quantiles of the fit window.
+        k = int(cfg.get('trend_knots', DEFAULT_TREND_KNOTS))
+        for j, q in enumerate(np.linspace(0, 1, k + 2)[1:-1], 1):
+            h = np.maximum(0.0, t - np.quantile(t[fit], q))
+            if h[fit].std() > 0:
+                C[f'trend_k{j}'] = (h - h[fit].mean()) / h[fit].std()
+
+    shock = df['shock'] if 'shock' in df.columns else (
+        (df['date'] >= pd.Timestamp(cfg['shock_start'])).astype(float) if cfg.get('shock_start') else pd.Series(0.0, index=df.index))
+    if shock[fit].std() > 0:
+        C['shock'] = shock
+    # Level shifts: a step from the given date onward. A shift that falls after the fit window has no variation in it
+    # and is left out (it cannot be learned from data that predates it).
+    for when in level_shift_dates(cfg):
+        step = (df['date'] >= when).astype(float)
+        if step[fit].std() > 0:
+            C[f"shift:{when.date()}"] = step
+    return C
 
 
 def calendar_controls(d, fit_mask=None, groups=None):
